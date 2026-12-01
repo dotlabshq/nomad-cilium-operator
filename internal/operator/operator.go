@@ -340,6 +340,17 @@ func (o *Operator) reconcile(ctx context.Context, ep cilium.Endpoint, aid, trigg
 	}
 
 	if !labels.Equal(have, want) {
+		// The agent compares a label request with the current labels by key
+		// only: a key that is already there keeps its old value. So a key
+		// whose value changes is first removed, then written with the new
+		// value.
+		if changed := labels.ChangedKeys(have, want); len(changed) > 0 {
+			if err := o.agent.SetUserLabels(ctx, ep.ID, labels.WithoutKeys(want, changed)); err != nil {
+				o.m.errors.Inc("kind", "agent")
+				log.Warn("cannot remove the old value of changed labels", "error", err)
+				return current(), false
+			}
+		}
 		if err := o.agent.SetUserLabels(ctx, ep.ID, want); err != nil {
 			o.m.errors.Inc("kind", "agent")
 			log.Warn("cannot set labels", "error", err)

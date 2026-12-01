@@ -8,7 +8,7 @@ that each point can be checked again on every Cilium upgrade.
 
 | Cilium | Nomad | State |
 |---|---|---|
-| 1.20.5 | 2.1.1 | The [conformance test](testing.md) passes (57 checks, one node, arm64, kernel 7.2). Also run on two amd64 nodes with WireGuard and Nomad ACLs (labelling only). |
+| 1.20.5 | 2.1.1 | The [conformance test](testing.md) passes (62 checks, one node, arm64, kernel 7.2). Also run on two amd64 nodes with WireGuard and Nomad ACLs (labelling only). |
 | older | | Not tested. Before 1.16 the allocation id was in `container-id`; the operator still reads that field as a fallback. |
 
 The points below were first read from the v1.20.5 source and are each exercised by the conformance test.
@@ -26,7 +26,10 @@ The points below were first read from the v1.20.5 source and are each exercised 
    labels from CNI arguments, most of this operator would be unnecessary.
 
 4. **User labels are set with `PATCH /v1/endpoint/{id}/labels`** and a body `{"user": ["source:key=value", …]}`. The
-   list is the complete desired set; the agent computes what to add and delete.
+   list is the complete desired set; the agent computes what to add and delete **by key only, ignoring the source and the
+   value** (`SplitUserLabelChanges` in `pkg/labels/oplabels.go`). A key that is already present keeps its old value. To
+   change a value, the operator first sends the set without that key, then the full set. (v0.1.0 and v0.2.0 did not, and
+   rewrote such a label every second without effect.)
 
 5. **`reserved:init` is removed by a request that changes nothing.** In 1.20 the agent keeps `reserved:init` next to
    the new labels when labels are added. It removes it when a label request arrives that adds and deletes nothing while

@@ -151,7 +151,7 @@ start_operator() {
   NCO_PROFILE_PLATFORM_NAMESPACES=platform NCO_PROFILE_PLATFORM_META_KEYS=role \
   NCO_PROFILE_PLATFORM_REQUIRED_KEYS=role NCO_PROFILE_PLATFORM_ALLOWED_VALUES=role=edge \
   NCO_PROFILE_PLATFORM_LABEL_SOURCE=platform NCO_PROFILE_PLATFORM_K8S_NAMESPACE_FROM=static:platform \
-  NCO_K8S_NAMESPACE_FROM=meta:tenant NCO_CLUSTER_NAME=conformance \
+  NCO_K8S_NAMESPACE_FROM=meta:tenant NCO_CLUSTER_NAME=${NCO_CLUSTER_NAME_OVERRIDE:-conformance} \
   NCO_POLICY_DIR="$POLICIES" NCO_POLICY_NAMESPACED_PATH=nco/tenants NCO_POLICY_CLUSTERWIDE_PATH=nco/baseline \
   NCO_POLICY_ACK_PATH=nco/ack NCO_POLICY_NAMESPACED_DENY_FIELDS=fromEntities,toEntities,toCIDR,toCIDRSet \
     nohup "$W/bin/nomad-cilium-operator" >>"$W/operator.log" 2>&1 &
@@ -385,7 +385,22 @@ check "the app copying the edge meta -> acme/api is dropped" blocked "$FAKE" "$A
 curl -fsS -X DELETE "$NOMAD_ADDR/v1/var/nco/baseline/edge" >/dev/null
 check "rule removed: edge -> acme/api is dropped" retry 30 blocked "$EDGE" "$API_IP"
 
-section "12. the operator is quiet in steady state"
+section "12. a label value changes on running endpoints (the cluster name is renamed)"
+# The agent keeps an existing key's old value unless the key is removed first.
+pkill -f "$W/bin/nomad-cilium-operator"; sleep 1
+NCO_CLUSTER_NAME_OVERRIDE=renamed start_operator
+check "the cluster label gets the new value" retry 15 has_label "$ACLIENT" k8s:io.cilium.k8s.policy.cluster=renamed
+check "the old value is gone" no_label "$ACLIENT" k8s:io.cilium.k8s.policy.cluster=conformance
+sleep 3
+C1=$(metric 'label_changes_on_live_endpoint_total ' | grep -v '^#' | awk '{print $2}'); sleep 4
+C2=$(metric 'label_changes_on_live_endpoint_total ' | grep -v '^#' | awk '{print $2}')
+check "no write loop afterwards ($C1 -> $C2)" [ "$C1" = "$C2" ]
+pkill -f "$W/bin/nomad-cilium-operator"; sleep 1
+start_operator
+check "and back: the original cluster name returns" retry 15 has_label "$ACLIENT" k8s:io.cilium.k8s.policy.cluster=conformance
+check "acme/client -> acme/api is open again" retry 30 reach "$ACLIENT" "$API_IP"
+
+section "13. the operator is quiet in steady state"
 sleep 5
 A1=$(metric 'labels_applied_total' | awk '{s+=$2} END {print s+0}')
 sleep 5

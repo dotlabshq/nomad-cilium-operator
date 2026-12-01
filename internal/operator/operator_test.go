@@ -61,6 +61,11 @@ func (f *fakeAgent) Endpoints(context.Context) ([]cilium.Endpoint, error) {
 	return out, nil
 }
 
+// SetUserLabels copies the agent's behaviour (Cilium 1.20,
+// SplitUserLabelChanges and ModifyIdentityLabels): labels are keyed by key
+// without source; a requested key that is already present is left as it is,
+// even with another value; a present key missing from the request is
+// deleted; reserved:init goes away only on a request that changes nothing.
 func (f *fakeAgent) SetUserLabels(_ context.Context, id int64, want []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -69,26 +74,43 @@ func (f *fakeAgent) SetUserLabels(_ context.Context, id int64, want []string) er
 		return cilium.ErrNotFound
 	}
 	f.patches++
-	var user []string
+	cur := map[string]string{}
 	init := false
 	for _, l := range e.Labels {
 		if l == labels.Init {
 			init = true
-		} else {
-			user = append(user, l)
+			continue
+		}
+		cur[labels.Key(l)] = l
+	}
+	req := map[string]string{}
+	for _, l := range want {
+		req[labels.Key(l)] = l
+	}
+	changed := false
+	for k, l := range req {
+		if _, ok := cur[k]; !ok {
+			cur[k] = l
+			changed = true
 		}
 	}
-	sort.Strings(user)
-	w := append([]string(nil), want...)
-	sort.Strings(w)
-	if labels.Equal(user, w) {
-		e.Labels = w // nothing changed: init goes away
-		return nil
+	for k := range cur {
+		if _, ok := req[k]; !ok {
+			delete(cur, k)
+			changed = true
+		}
 	}
-	e.Labels = w
+	if !changed {
+		init = false
+	}
+	e.Labels = nil
+	for _, l := range cur {
+		e.Labels = append(e.Labels, l)
+	}
 	if init {
 		e.Labels = append(e.Labels, labels.Init)
 	}
+	sort.Strings(e.Labels)
 	return nil
 }
 
@@ -597,5 +619,52 @@ func TestPlatformProfileRefusesAValueOutsideItsList(t *testing.T) {
 	o.Pass(context.Background(), TriggerTick)
 	if got := a.labelsOf(1); !labels.Equal(got, []string{labels.Init}) {
 		t.Errorf("labels = %v, want only reserved:init", got)
+	}
+}
+
+// A value change under a key the endpoint already has: the agent keeps the
+// old value unless the key is removed first. Seen when the cluster name was
+// changed on a running cluster.
+func TestValueChangeOfAnExistingKey(t *testing.T) {
+	old := []string{
+		"k8s:io.cilium.k8s.policy.cluster=spike",
+		"k8s:io.kubernetes.pod.namespace=acme",
+		"nomad:app=api",
+		"nomad:tenant=acme",
+	}
+	a, n := &fakeAgent{}, &fakeNomad{}
+	a.add(1, allocA, old...)
+	n.set(allocA, map[string]string{"tenant": "acme", "app": "api"}, false)
+	o, reg := newOp(t, nil, a, n) // NCO_CLUSTER_NAME=test
+
+	o.Pass(context.Background(), TriggerTick)
+	if got := a.labelsOf(1); !labels.Equal(got, wantA) {
+		t.Fatalf("labels = %v, want %v", got, wantA)
+	}
+
+	// And it stays converged: no write loop.
+	patches := a.patches
+	for i := 0; i < 3; i++ {
+		o.Pass(context.Background(), TriggerTick)
+	}
+	if a.patches != patches {
+		t.Errorf("%d more writes after convergence", a.patches-patches)
+	}
+	if !metric(reg, `nomad_cilium_operator_label_changes_on_live_endpoint_total 1`) {
+		t.Error("label_changes_on_live_endpoint_total not 1")
+	}
+}
+
+func TestValueChangeOfMetaOnAnEndpointInInit(t *testing.T) {
+	a, n := &fakeAgent{}, &fakeNomad{}
+	// Labelled once with an old value and init never cleared.
+	a.add(1, allocA, "k8s:io.cilium.k8s.policy.cluster=test", "k8s:io.kubernetes.pod.namespace=acme",
+		"nomad:app=worker", "nomad:tenant=acme", labels.Init)
+	n.set(allocA, map[string]string{"tenant": "acme", "app": "api"}, false)
+	o, _ := newOp(t, nil, a, n)
+
+	o.Pass(context.Background(), TriggerTick)
+	if got := a.labelsOf(1); !labels.Equal(got, wantA) {
+		t.Fatalf("labels = %v, want %v", got, wantA)
 	}
 }

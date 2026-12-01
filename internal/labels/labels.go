@@ -139,6 +139,48 @@ func Managed(c *config.Config, current []string) []string {
 	return out
 }
 
+// Key returns the key of a "source:key=value" label, without its source:
+// the agent keys labels by this alone.
+func Key(label string) string {
+	k, _, _ := strings.Cut(label, "=")
+	if _, after, ok := strings.Cut(k, ":"); ok {
+		return after
+	}
+	return k
+}
+
+// ChangedKeys returns the keys that have and want both carry, with a
+// different value or source.
+func ChangedKeys(have, want []string) []string {
+	cur := map[string]string{}
+	for _, l := range have {
+		cur[Key(l)] = l
+	}
+	var out []string
+	for _, l := range want {
+		if old, ok := cur[Key(l)]; ok && old != l {
+			out = append(out, Key(l))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// WithoutKeys returns the labels whose key is not in keys.
+func WithoutKeys(lbls, keys []string) []string {
+	drop := map[string]bool{}
+	for _, k := range keys {
+		drop[k] = true
+	}
+	out := []string{}
+	for _, l := range lbls {
+		if !drop[Key(l)] {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 // HasInit reports whether the endpoint still carries reserved:init.
 func HasInit(current []string) bool {
 	return contains(current, Init)

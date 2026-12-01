@@ -44,7 +44,9 @@ Then it checks, in order:
     deleting the variable removes the file and the access; hand-placed files are left alone.
 11. Profiles: a job in a platform namespace gets labels with the platform profile's own key and source; an application
     job with the same meta does not; a clusterwide rule that selects the platform source admits only the platform job.
-12. In steady state the operator writes nothing, and the event stream is connected.
+12. A label value changes on running endpoints (the operator's cluster name is changed): the new value replaces the old
+    one, with no write loop, and changing it back restores access.
+13. In steady state the operator writes nothing, and the event stream is connected.
 
 Reachability is probed with `curl` from inside each allocation's network namespace. "Dropped" means ten attempts in a
 row failed. `nomad alloc exec` is not used for this: its exit status turned out not to be reliable enough to assert on,

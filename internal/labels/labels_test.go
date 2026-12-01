@@ -142,3 +142,19 @@ func TestManaged(t *testing.T) {
 		t.Errorf("managed = %s, want %s", s, want)
 	}
 }
+
+func TestChangedKeys(t *testing.T) {
+	have := []string{"k8s:io.cilium.k8s.policy.cluster=spike", "nomad:app=api", "nomad:tenant=acme"}
+	want := []string{"k8s:io.cilium.k8s.policy.cluster=prod", "nomad:app=api", "platform:tenant=acme", "nomad:new=x"}
+	got := ChangedKeys(have, want)
+	if strings.Join(got, ",") != "io.cilium.k8s.policy.cluster,tenant" {
+		t.Errorf("changed = %v", got)
+	}
+	rest := WithoutKeys(want, got)
+	if strings.Join(rest, ",") != "nomad:app=api,nomad:new=x" {
+		t.Errorf("without = %v", rest)
+	}
+	if Key("k8s:io.kubernetes.pod.namespace=a") != "io.kubernetes.pod.namespace" || Key("reserved:init") != "init" {
+		t.Error("Key")
+	}
+}
