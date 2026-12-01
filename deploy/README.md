@@ -2,8 +2,10 @@
 
 Run one operator on every node that runs a Cilium agent, as a host service.
 
+Download the binary for your architecture from the releases page and check it (see the README's Install section), then:
+
 ```sh
-install -m 0755 nomad-cilium-operator /usr/local/bin/
+install -m 0755 nomad-cilium-operator-linux-$arch /usr/local/bin/nomad-cilium-operator
 install -d -m 0700 /etc/nomad-cilium-operator
 install -m 0600 env.example /etc/nomad-cilium-operator/env        # then edit it
 install -m 0400 /dev/stdin /etc/nomad-cilium-operator/nomad-token # paste the token, Ctrl-D

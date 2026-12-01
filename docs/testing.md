@@ -3,7 +3,7 @@
 ## Unit tests
 
 ```sh
-make test
+just test
 ```
 
 They run without Cilium or Nomad. The reconcile loop and the policy sync are tested against in-memory fakes; the two API clients are tested
@@ -57,7 +57,7 @@ free disk first. On OrbStack a full host disk stops every machine and container,
 On macOS with [OrbStack](https://orbstack.dev):
 
 ```sh
-./test/conformance/run-orbstack.sh           # creates the machine "nco-conformance" if needed
+just conformance                             # creates the machine "nco-conformance" if needed
 ./test/conformance/run-orbstack.sh down      # stop everything inside it
 ./test/conformance/run-orbstack.sh delete    # delete the machine
 ```
@@ -65,7 +65,7 @@ On macOS with [OrbStack](https://orbstack.dev):
 On any Debian or Ubuntu VM, as root:
 
 ```sh
-make build-linux
+just build-linux
 sudo OPERATOR_BIN=$PWD/dist/nomad-cilium-operator-linux-amd64 ./test/conformance/vm.sh
 ```
 

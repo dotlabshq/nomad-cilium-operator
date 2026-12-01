@@ -145,14 +145,37 @@ The full list, including orphan clean-up, intervals and metrics, is in [docs/con
 - [docs/testing.md](docs/testing.md): unit tests and the conformance test.
 - [docs/netreap.md](docs/netreap.md): how this differs from netreap.
 
-## Build
+## Install
+
+Static Linux binaries for amd64 and arm64 are on the [releases page](https://github.com/dotlabshq/nomad-cilium-operator/releases).
 
 ```sh
-make build     # ./bin/nomad-cilium-operator
-make test      # unit tests with the race detector
+version=v0.1.0
+arch=$(dpkg --print-architecture 2>/dev/null || uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+base=https://github.com/dotlabshq/nomad-cilium-operator/releases/download/$version
+curl -fsSLO "$base/nomad-cilium-operator-linux-$arch" -fsSLO "$base/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+sudo install -m 0755 "nomad-cilium-operator-linux-$arch" /usr/local/bin/nomad-cilium-operator
+nomad-cilium-operator version
 ```
 
-Go 1.23 or newer. There are no third-party dependencies.
+Pin a version and its checksum in your configuration management. Then follow [deploy/README.md](deploy/README.md).
+
+## Build and release
+
+Needs Go 1.23 or newer and [just](https://github.com/casey/just). There are no third-party dependencies.
+
+```sh
+just build          # ./bin/nomad-cilium-operator for this machine
+just build-linux    # ./dist: linux amd64 and arm64, with SHA256SUMS
+just test           # unit tests with the race detector
+just check          # go vet and gofmt
+just conformance    # the conformance test in an OrbStack VM (docs/testing.md)
+```
+
+Releases follow [semantic versioning](https://semver.org). `just release v1.2.3` tags `main` (it must be clean and
+pushed), builds both binaries from a clean checkout of the tag, and publishes them with `SHA256SUMS` as a GitHub release.
+It needs the GitHub CLI (`gh`), logged in with write access.
 
 ## License
 
