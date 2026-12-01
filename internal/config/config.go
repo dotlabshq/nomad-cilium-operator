@@ -49,6 +49,26 @@ type Config struct {
 
 	MetricsAddr string
 	LogLevel    string
+
+	Policy Policy
+}
+
+// Policy configures the optional policy sync: Nomad Variables in, policy
+// files for the agent's --static-cnp-path out. It is off unless Dir and at
+// least one prefix are set.
+type Policy struct {
+	Dir            string   // the agent's static policy directory
+	VarNamespace   string   // Nomad namespace that holds the variables
+	NamespacedPath string   // variables under <this>/<namespace>/... hold namespaced policies
+	ClusterPath    string   // variables under <this>/... may hold clusterwide policies
+	AckPath        string   // write what was applied to <this>/<node id>; "" for none
+	DenyFields     []string // rule fields refused in namespaced policies
+	MaxBytes       int
+}
+
+// Enabled reports whether the policy sync should run.
+func (p Policy) Enabled() bool {
+	return p.Dir != "" && (p.NamespacedPath != "" || p.ClusterPath != "")
 }
 
 // Load reads the configuration from the environment and validates it.
@@ -108,6 +128,29 @@ func FromEnv(get func(string) string, readFile func(string) ([]byte, error)) (*C
 		MetricsAddr:       str("NCO_METRICS_ADDR", "127.0.0.1:9477"),
 		LogLevel:          strings.ToLower(str("NCO_LOG_LEVEL", "info")),
 	}
+	c.Policy = Policy{
+		Dir:            str("NCO_POLICY_DIR", ""),
+		VarNamespace:   str("NCO_POLICY_VAR_NAMESPACE", "default"),
+		NamespacedPath: strings.Trim(str("NCO_POLICY_NAMESPACED_PATH", ""), "/"),
+		ClusterPath:    strings.Trim(str("NCO_POLICY_CLUSTERWIDE_PATH", ""), "/"),
+		AckPath:        strings.Trim(str("NCO_POLICY_ACK_PATH", ""), "/"),
+		DenyFields:     list(str("NCO_POLICY_NAMESPACED_DENY_FIELDS", "")),
+		MaxBytes:       60 * 1024,
+	}
+	if p := c.Policy; (p.NamespacedPath != "" || p.ClusterPath != "") && p.Dir == "" {
+		errs = append(errs, "NCO_POLICY_DIR: required when a policy path is set")
+	} else if p.Dir != "" && !strings.HasPrefix(p.Dir, "/") {
+		errs = append(errs, "NCO_POLICY_DIR: use an absolute path")
+	} else if p.Dir != "" && p.NamespacedPath == "" && p.ClusterPath == "" {
+		errs = append(errs, "NCO_POLICY_DIR: set NCO_POLICY_NAMESPACED_PATH or NCO_POLICY_CLUSTERWIDE_PATH too")
+	}
+	if p := c.Policy; p.NamespacedPath != "" && p.ClusterPath != "" && overlap(p.NamespacedPath, p.ClusterPath) {
+		errs = append(errs, "NCO_POLICY_NAMESPACED_PATH and NCO_POLICY_CLUSTERWIDE_PATH: one must not contain the other")
+	}
+	if p := c.Policy; p.AckPath != "" && (overlap(p.AckPath, p.NamespacedPath) || overlap(p.AckPath, p.ClusterPath)) {
+		errs = append(errs, "NCO_POLICY_ACK_PATH: must be outside the policy paths")
+	}
+
 	if c.MetricsAddr == "off" {
 		c.MetricsAddr = ""
 	}
@@ -209,6 +252,14 @@ func (c *Config) Trusted(namespace string) bool {
 		}
 	}
 	return false
+}
+
+// overlap reports whether one variable path is the other or contains it.
+func overlap(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
 func plain(s string) bool {

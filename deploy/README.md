@@ -31,6 +31,9 @@ agent {
 }
 ```
 
+With policy sync on, add the variable rules from `docs/policy-sync.md`, and add the policy directory to the unit's
+writable paths (`ReadWritePaths=/etc/cilium/policies` in a drop-in), because the unit runs with a read-only file system.
+
 `agent:read` is used once at start to learn the local node id; leave it out and set `NCO_NODE_ID` instead if you prefer.
 
 ## Upgrading

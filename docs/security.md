@@ -18,6 +18,8 @@ The labels this operator writes decide what a workload may reach. They are only 
 3. **Whoever can write Cilium's kvstore.** The kvstore maps label sets to identities.
    - Run it with TLS and client authentication, reachable only from the agents.
 4. **Whoever can write the policy directory** (`--static-cnp-path`).
+   - With policy sync on, that includes whoever can write the policy variables in Nomad. Limit it with Nomad ACLs, and
+     keep the clusterwide path and the namespaced path with different writers.
 
 A workload must not be able to do any of these. With default-deny policy that denies the host and the node network, and
 without extra capabilities (`NET_ADMIN`, `NET_RAW`), a container has no path to them.
@@ -32,7 +34,9 @@ without extra capabilities (`NET_ADMIN`, `NET_RAW`), a container has no path to 
 - **Reserved sources are refused.** The label source cannot be `reserved`, `k8s` or `any`.
 - **Untrusted namespaces cannot set labels** (when `NCO_TRUSTED_NAMESPACES` is set); their endpoints get a marker label only.
 - **Terminal allocations are never labelled.**
-- **Read-only towards Nomad.** The token needs no write permission.
+- **Nearly read-only towards Nomad.** The token needs no write permission, except for the node's own acknowledgement
+  variable when policy sync is on.
+- **Policy documents are validated before they reach the agent**, and a refused document never replaces a good one.
 - **The token is not logged**, and can be read from a root-only file.
 
 ## Write policies against the label source

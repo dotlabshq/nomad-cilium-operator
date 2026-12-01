@@ -7,10 +7,9 @@ It is one small daemon per node. It reads the `meta` of each Nomad allocation on
 as labels on the allocation's Cilium endpoint. Cilium turns those labels into a security identity, and network policy can
 then select workloads by what they are (`tenant=acme`, `app=api`) instead of by IP address.
 
-> **Status: early.** Written against Cilium 1.20; the unit tests pass, and the automated conformance test has not
-> completed a run yet (see [docs/compatibility.md](docs/compatibility.md)).
-> Cilium does not document or test running without Kubernetes, so pin your Cilium version and run the
-> [conformance test](docs/testing.md) before every upgrade.
+> **Status: early.** Tested against Cilium 1.20.5 and Nomad 2.1.1 with the [conformance test](docs/testing.md), on one
+> node. Cilium does not document or test running without Kubernetes, so pin your Cilium version and run the conformance
+> test before every upgrade (see [docs/compatibility.md](docs/compatibility.md)).
 
 ## Why this exists
 
@@ -114,7 +113,8 @@ configured as a CNI network, and a Nomad token that can read jobs (when ACLs are
            - matchLabels: { "nomad:app": client }
    ```
 
-   Load it with the agent's `--static-cnp-path` directory.
+   Load it with the agent's `--static-cnp-path` directory. The operator can put the files there on every node; see
+   [docs/policy-sync.md](docs/policy-sync.md).
 
 ## Configuration
 
@@ -139,6 +139,7 @@ The full list, including orphan clean-up, intervals and metrics, is in [docs/con
 
 - [docs/design.md](docs/design.md): how it works, the `reserved:init` window, failure behaviour.
 - [docs/configuration.md](docs/configuration.md): every setting.
+- [docs/policy-sync.md](docs/policy-sync.md): optional: distribute policy files to every node from Nomad Variables.
 - [docs/security.md](docs/security.md): the trust model, and what you must protect for labels to mean anything.
 - [docs/compatibility.md](docs/compatibility.md): the Cilium behaviour this relies on, and what to check on an upgrade.
 - [docs/testing.md](docs/testing.md): unit tests and the conformance test.

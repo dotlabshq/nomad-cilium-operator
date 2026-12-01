@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestAllocation(t *testing.T) {
@@ -95,5 +97,50 @@ func TestStreamAllocations(t *testing.T) {
 	}
 	if len(events) != 2 || events[0] != (AllocEvent{"a1", "n1"}) || events[1] != (AllocEvent{"a2", ""}) {
 		t.Errorf("events = %+v", events)
+	}
+}
+
+func TestVars(t *testing.T) {
+	var put string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vars":
+			if r.URL.Query().Get("prefix") != "net" || r.URL.Query().Get("namespace") != "ops" {
+				t.Errorf("query = %s", r.URL.RawQuery)
+			}
+			if r.URL.Query().Get("index") == "12" && r.URL.Query().Get("wait") != "30s" {
+				t.Errorf("blocking query without wait: %s", r.URL.RawQuery)
+			}
+			w.Header().Set("X-Nomad-Index", "42")
+			io.WriteString(w, `[{"Path":"net/a","ModifyIndex":40},{"Path":"net/b c","ModifyIndex":42}]`)
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/v1/var/net/b%20c":
+			io.WriteString(w, `{"Path":"net/b c","Items":{"policy":"{}","revision":"3"}}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/var/net/ack/n1":
+			b, _ := io.ReadAll(r.Body)
+			put = string(b)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "", "*", "")
+	ctx := context.Background()
+
+	list, idx, err := c.ListVars(ctx, "ops", "net", 12, 30*time.Second)
+	if err != nil || idx != 42 || len(list) != 2 || list[1] != (VarMeta{"net/b c", 42}) {
+		t.Fatalf("list = %+v idx = %d err = %v", list, idx, err)
+	}
+	items, err := c.GetVar(ctx, "ops", "net/b c")
+	if err != nil || items["revision"] != "3" {
+		t.Fatalf("items = %v err = %v", items, err)
+	}
+	if _, err := c.GetVar(ctx, "ops", "net/missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("error = %v, want ErrNotFound", err)
+	}
+	if err := c.PutVar(ctx, "ops", "net/ack/n1", map[string]string{"state": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(put, `"Path":"net/ack/n1"`) || !strings.Contains(put, `"state":"x"`) || !strings.Contains(put, `"Namespace":"ops"`) {
+		t.Errorf("put body = %s", put)
 	}
 }

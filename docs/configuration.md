@@ -22,7 +22,8 @@ start with a message that names the variable.
 | `NCO_NODE_ID` | (asked from the agent) | The Nomad node id of this host. Set it only when `NOMAD_ADDR` is not this host's client agent. |
 
 The token needs to read allocations and their jobs (`read-job` in the namespaces you use) and, when `NCO_NODE_ID` is not
-set, `agent:read` for the local agent. It needs no write permission.
+set, `agent:read` for the local agent. It needs no write permission, except for its own acknowledgement variable when
+policy sync is on.
 
 ## Which meta becomes labels
 
@@ -99,6 +100,19 @@ is not labelled.
 |---|---|---|
 | `NCO_ORPHAN_GRACE` | `10m` | How long an endpoint's allocation must be gone or terminal before the endpoint counts as an orphan. |
 | `NCO_ORPHAN_DELETE` | `false` | Delete orphans. With `false` they are only reported. |
+
+## Policy sync
+
+Off unless set. See [policy-sync.md](policy-sync.md) for the full description.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_POLICY_DIR` | (none) | The agent's `--static-cnp-path` directory. |
+| `NCO_POLICY_NAMESPACED_PATH` | (none) | Variable path for namespaced policy: `<path>/<namespace>/…`. |
+| `NCO_POLICY_CLUSTERWIDE_PATH` | (none) | Variable path for clusterwide policy. |
+| `NCO_POLICY_ACK_PATH` | (none) | Variable path where each node reports what it applied. |
+| `NCO_POLICY_VAR_NAMESPACE` | `default` | Nomad namespace of these variables. |
+| `NCO_POLICY_NAMESPACED_DENY_FIELDS` | (none) | Rule fields refused in namespaced policies. |
 
 ## Observability
 

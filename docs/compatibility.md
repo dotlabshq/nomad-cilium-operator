@@ -6,10 +6,12 @@ that each point can be checked again on every Cilium upgrade.
 
 ## Status
 
-| Cilium | State |
-|---|---|
-| 1.20.x | The agent behaviour below was read from the v1.20.5 source and the same label path, driven through the agent CLI, was seen working on a real 1.20.5 cluster (labels become identities, policy by identity is enforced, labels survive a reschedule and an agent restart). **The automated conformance test in this repository has not completed a run yet.** |
-| older | Not tested. Before 1.16 the allocation id was in `container-id`; the operator still reads that field as a fallback. |
+| Cilium | Nomad | State |
+|---|---|---|
+| 1.20.5 | 2.1.1 | The [conformance test](testing.md) passes (49 checks, one node, arm64, kernel 7.2). |
+| older | | Not tested. Before 1.16 the allocation id was in `container-id`; the operator still reads that field as a fallback. |
+
+The points below were first read from the v1.20.5 source and are each exercised by the conformance test.
 
 ## What the operator relies on
 
@@ -44,8 +46,23 @@ that each point can be checked again on every Cilium upgrade.
 
 10. **`DELETE /v1/endpoint/{id}`** removes an endpoint (used only with `NCO_ORPHAN_DELETE=true`).
 
-Not used by the operator, but needed by any setup like this: policy is loaded from files with `--static-cnp-path`
-(the `cilium-dbg policy import` command no longer exists in 1.20).
+Policy, for policy sync and for any setup like this:
+
+11. **Policy is loaded from files** in the `--static-cnp-path` directory (the `cilium-dbg policy import` command no
+    longer exists in 1.20). The agent picks up a new file, a file replaced through a rename, and a deleted file within
+    seconds.
+
+12. **The agent names a policy after its file, not after `metadata.name`, and refuses a file whose name is not a
+    lowercase RFC 1123 subdomain.** A file name with an underscore or an upper-case letter is skipped with only a log
+    line (`CNP name parse validation failed`). The operator therefore writes one policy per file and builds file names
+    from `[a-z0-9-]` only.
+
+13. **A namespaced `CiliumNetworkPolicy` is confined to its namespace**, also without Kubernetes: its selectors only
+    match endpoints whose `k8s:io.kubernetes.pod.namespace` label equals `metadata.namespace`.
+
+14. **Selectors can name the label source**: `matchLabels: {"nomad:app": "api"}`.
+
+15. **JSON policy files are accepted** under a `.yaml` name.
 
 ## Upgrade checklist
 

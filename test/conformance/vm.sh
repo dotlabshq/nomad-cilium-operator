@@ -28,10 +28,15 @@ export NOMAD_ADDR=http://127.0.0.1:4646
 
 down() {
   nomad job stop -purge acme-api acme-client globex-client nolabel late >/dev/null 2>&1
+  curl -fsS -X DELETE "$NOMAD_ADDR/v1/var/nco/tenants/acme/client-accepts-api" >/dev/null 2>&1
   sleep 2
   pkill -f "$W/bin/nomad-cilium-operator" 2>/dev/null
   pkill -x nomad 2>/dev/null
+  # Containers of the dev agent's allocations outlive it; remove them, and the
+  # agent's saved endpoints, so that every run starts clean.
+  docker ps -aq --filter name='^app-' --filter name='^nomad_init_' | xargs -r docker rm -f >/dev/null 2>&1
   docker rm -f nco-cilium nco-etcd >/dev/null 2>&1
+  rm -rf /var/run/cilium/state
   echo "stopped"
 }
 if [ "${1:-}" = down ]; then down; exit 0; fi
@@ -52,15 +57,28 @@ retry() { # retry <seconds> <command...>
 
 cilium() { docker exec nco-cilium cilium-dbg "$@"; }
 alloc_of() { nomad job allocs -json "$1" | jq -r '[.[] | select(.ClientStatus=="running")][0].ID'; }
-ip_of() { nomad operator api "/v1/allocation/$1" | jq -r '.NetworkStatus.Address'; }
+ip_of() { curl -fsS "$NOMAD_ADDR/v1/allocation/$1" | jq -r '.NetworkStatus.Address'; }
+put_var() { # put_var <path> <policy file> <revision>
+  jq -n --arg p "$1" --rawfile doc "$2" --arg r "$3" '{Path: $p, Items: {policy: $doc, revision: $r}}' \
+    | curl -fsS -X PUT -d @- "$NOMAD_ADDR/v1/var/$1" >/dev/null
+}
+ack() { curl -fsS "$NOMAD_ADDR/v1/var/nco/ack/$NODE_ID" | jq -r '.Items.state'; }
 ep_labels() { # endpoint labels of an allocation, one per line
   cilium endpoint list -o json | jq -r --arg a "$1" \
     '.[] | select((.status["external-identifiers"]["cni-attachment-id"] // "") | startswith($a)) | .status.labels["security-relevant"][]'
 }
 has_label() { ep_labels "$1" | grep -qxF "$2"; }
 no_label() { ! has_label "$1" "$2"; }
-reach() { nomad alloc exec -task app "$1" wget -q -T 3 -O /dev/null "http://$2:8080/"; }
-blocked() { ! reach "$1" "$2"; }
+# Probe from inside the allocation's network namespace. (nomad alloc exec is
+# not used: its exit status is not reliable enough to assert on.)
+reach() {
+  local pid; pid=$(docker inspect -f '{{.State.Pid}}' "app-$1") || return 1
+  nsenter -t "$pid" -n curl -s -m 3 -o /dev/null "http://$2:8080/"
+}
+# never_reach: every one of 10 attempts must fail. always_reach: every one must succeed.
+never_reach() { for _ in 1 2 3 4 5 6 7 8 9 10; do reach "$1" "$2" && return 1; done; return 0; }
+always_reach() { for _ in 1 2 3 4 5 6 7 8 9 10; do reach "$1" "$2" || return 1; done; return 0; }
+blocked() { never_reach "$1" "$2"; }
 metric() { curl -fsS http://127.0.0.1:9477/metrics | grep -F "$1"; }
 
 run_job() { # run_job <job> [tenant] [app]
@@ -91,12 +109,14 @@ job "$job" {
   }
 }
 HCL
-  nomad job run -detach "$W/$job.nomad.hcl" >/dev/null
+  nomad job run -detach "$W/$job.nomad.hcl" >/dev/null 2>&1
 }
 
 start_operator() {
   NCO_META_KEYS=tenant,app NCO_META_FROM=group NCO_REQUIRED_KEYS=tenant \
   NCO_K8S_NAMESPACE_FROM=meta:tenant NCO_CLUSTER_NAME=conformance \
+  NCO_POLICY_DIR="$POLICIES" NCO_POLICY_NAMESPACED_PATH=nco/tenants NCO_POLICY_CLUSTERWIDE_PATH=nco/baseline \
+  NCO_POLICY_ACK_PATH=nco/ack NCO_POLICY_NAMESPACED_DENY_FIELDS=fromEntities,toEntities,toCIDR,toCIDRSet \
     nohup "$W/bin/nomad-cilium-operator" >>"$W/operator.log" 2>&1 &
 }
 
@@ -181,6 +201,7 @@ retry 60 nomad node status -self || { echo "nomad does not start"; tail -20 "$W/
 retry 30 sh -c 'nomad node status -self -json | jq -e ".Attributes[\"plugins.cni.version.cilium-cni\"]"' \
   || { echo "nomad does not see the cilium CNI plugin"; exit 1; }
 docker pull -q "$APP_IMAGE" >/dev/null
+NODE_ID=$(nomad node status -self -json | jq -r .ID)
 
 echo "cilium: $(cilium version 2>/dev/null | head -1)"
 echo "nomad:  $(nomad version | head -1)"
@@ -227,6 +248,7 @@ section "5. policy by identity (static policy files, explicit label source)"
 API_IP=$(ip_of "$API"); ACLIENT_IP=$(ip_of "$ACLIENT")
 echo "  acme-api $API_IP, acme-client $ACLIENT_IP"
 check "acme/client -> acme/api is open" retry 20 reach "$ACLIENT" "$API_IP"
+check "and it stays open (10 of 10)" always_reach "$ACLIENT" "$API_IP"
 check "globex/client -> acme/api is dropped (same app label, other namespace)" blocked "$GCLIENT" "$API_IP"
 check "unlabelled (init) -> acme/api is dropped" blocked "$NOLABEL" "$API_IP"
 check "acme/api -> acme/client is dropped (one-way allow)" blocked "$API" "$ACLIENT_IP"
@@ -269,7 +291,37 @@ check "after the operator starts it is labelled" retry 15 has_label "$LATE" noma
 check "and init is gone" retry 10 no_label "$LATE" reserved:init
 check "and it reaches acme/api" retry 20 reach "$LATE" "$API_IP"
 
-section "10. the operator is quiet in steady state"
+section "10. policy sync from Nomad Variables"
+V=nco/tenants/acme/client-accepts-api
+cat > "$W/var-ok.json" <<'JSON'
+{"apiVersion":"cilium.io/v2","kind":"CiliumNetworkPolicy",
+ "metadata":{"name":"client-accepts-api","namespace":"acme"},
+ "spec":{"endpointSelector":{"matchLabels":{"nomad:app":"client"}},
+         "ingress":[{"fromEndpoints":[{"matchLabels":{"nomad:app":"api"}}],
+                     "toPorts":[{"ports":[{"port":"8080","protocol":"TCP"}]}]}]}}
+JSON
+sed 's/"namespace":"acme"/"namespace":"globex"/' "$W/var-ok.json" > "$W/var-other-ns.json"
+sed 's/"ingress":\[{/"ingress":[{"fromEntities":["world"],/' "$W/var-ok.json" > "$W/var-denied-field.json"
+check "before: acme/api -> acme/client is dropped" blocked "$API" "$ACLIENT_IP"
+put_var "$V" "$W/var-ok.json" 1
+check "a policy variable becomes a file in the policy directory" retry 15 sh -c "ls $POLICIES | grep -q '^nco-.*client-accepts-api'"
+check "the agent accepts the file name" sh -c "sleep 3; ! docker logs nco-cilium 2>&1 | grep -q 'validation failed.*nco-'"
+check "and the agent enforces it: acme/api -> acme/client is open" retry 30 reach "$API" "$ACLIENT_IP"
+check "and it stays open (10 of 10)" always_reach "$API" "$ACLIENT_IP"
+check "the node acks revision 1" retry 15 sh -c "curl -fsS $NOMAD_ADDR/v1/var/nco/ack/$NODE_ID | jq -r .Items.state | jq -e '.applied[\"$V\"] == \"1\"'"
+check "hand-placed policy files are left alone" sh -c "[ -f $POLICIES/acme.yaml ] && [ -f $POLICIES/egress.yaml ]"
+put_var "$V" "$W/var-other-ns.json" 2
+check "a document for another namespace is rejected and reported" retry 15 sh -c "curl -fsS $NOMAD_ADDR/v1/var/nco/ack/$NODE_ID | jq -r .Items.state | jq -e '(.rejected[\"$V\"] | test(\"namespace\")) and .applied[\"$V\"] == \"1\"'"
+check "the previous version stays enforced (10 of 10)" always_reach "$API" "$ACLIENT_IP"
+put_var "$V" "$W/var-denied-field.json" 3
+check "a denied rule field is rejected" retry 15 sh -c "curl -fsS $NOMAD_ADDR/v1/var/nco/ack/$NODE_ID | jq -r .Items.state | jq -e '.rejected[\"$V\"] | test(\"fromEntities\")'"
+curl -fsS -X DELETE "$NOMAD_ADDR/v1/var/$V" >/dev/null
+check "variable deleted: the file goes" retry 15 sh -c "! ls $POLICIES | grep -q client-accepts-api"
+check "and acme/api -> acme/client is dropped again" retry 30 blocked "$API" "$ACLIENT_IP"
+check "the agent did not complain about temporary files" sh -c "! docker logs nco-cilium 2>&1 | grep -q 'nco-tmp'"
+echo "  ack: $(ack)"
+
+section "11. the operator is quiet in steady state"
 sleep 5
 A1=$(metric 'labels_applied_total' | awk '{s+=$2} END {print s+0}')
 sleep 5

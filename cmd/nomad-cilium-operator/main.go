@@ -18,6 +18,7 @@ import (
 	"github.com/dotlabshq/nomad-cilium-operator/internal/metrics"
 	"github.com/dotlabshq/nomad-cilium-operator/internal/nomad"
 	"github.com/dotlabshq/nomad-cilium-operator/internal/operator"
+	"github.com/dotlabshq/nomad-cilium-operator/internal/policy"
 )
 
 var version = "dev"
@@ -113,6 +114,16 @@ func run() error {
 		"events", cfg.Events,
 		"orphan_delete", cfg.OrphanDelete,
 	)
+
+	if cfg.Policy.Enabled() {
+		log.Info("policy sync on",
+			"dir", cfg.Policy.Dir,
+			"namespaced_path", cfg.Policy.NamespacedPath,
+			"clusterwide_path", cfg.Policy.ClusterPath,
+			"ack_path", cfg.Policy.AckPath,
+		)
+		go policy.New(cfg.Policy, sched, nodeID, reg, log).Run(ctx, cfg.ResyncInterval)
+	}
 
 	operator.New(cfg, agent, sched, nodeID, reg, log).Run(ctx)
 	log.Info("stopped")

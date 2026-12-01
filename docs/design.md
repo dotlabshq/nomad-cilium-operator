@@ -82,7 +82,9 @@ call and no Nomad calls.
 
 Between the moment the endpoint exists and the moment it is labelled, the workload has the `init` identity. With
 `--enable-policy=always` it can reach nothing during that window. The window is at most one poll interval plus one Nomad
-lookup. The histogram `label_latency_seconds` measures it from the pass that first saw the endpoint.
+lookup. The histogram `label_latency_seconds` measures from the pass that first saw the endpoint, so it does not
+include the wait for that pass: add up to one poll interval. In the conformance test an endpoint was labelled within
+milliseconds of being seen.
 
 Consequences:
 
@@ -111,10 +113,13 @@ allocation is unknown to Nomad, or terminal, for longer than `NCO_ORPHAN_GRACE` 
 
 A terminal allocation's endpoint is never labelled.
 
+## Policy sync
+
+Optionally, the operator also keeps the agent's static policy directory equal to a set of Nomad Variables, and reports
+per node what it applied. See [policy-sync.md](policy-sync.md).
+
 ## What it does not do
 
-- **Policy distribution.** Policy files for `--static-cnp-path` must reach every node by other means (configuration
-  management, a sync job). This may become an optional part of the operator.
 - **Node clean-up in the kvstore.** When a node is removed for good, delete its Cilium node entry from the kvstore as part
   of your node removal procedure.
 - **Installing or running Cilium.**
@@ -138,5 +143,9 @@ Served on `NCO_METRICS_ADDR` (default `127.0.0.1:9477`) at `/metrics`, all prefi
 | `orphan_endpoints_deleted_total` | counter | Orphans deleted. |
 | `errors_total{kind}` | counter | `agent`, `nomad`, `event_stream`. |
 
+With policy sync on, also: `policy_documents{state}` (`applied`, `rejected`), `policy_synced`,
+`policy_last_sync_timestamp_seconds`, `policy_file_changes_total` and `policy_errors_total{kind}` (`nomad`, `disk`,
+`rejected`, `ack`).
+
 Worth alerting on: `endpoints{state="invalid"} > 0`, `endpoints{state="pending"} > 0` for more than a few seconds,
-`agent_reachable == 0`, a stale `last_pass_timestamp_seconds`, and `orphan_endpoints > 0`.
+`agent_reachable == 0`, a stale `last_pass_timestamp_seconds`, `orphan_endpoints > 0`, and `policy_documents{state="rejected"} > 0`.

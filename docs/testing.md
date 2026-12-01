@@ -6,7 +6,7 @@
 make test
 ```
 
-They run without Cilium or Nomad. The reconcile loop is tested against in-memory fakes; the two API clients are tested
+They run without Cilium or Nomad. The reconcile loop and the policy sync are tested against in-memory fakes; the two API clients are tested
 against local HTTP servers (the Cilium one over a unix socket). The fake agent copies one behaviour of the real one that
 the operator depends on: a label request that changes something keeps `reserved:init`, and a request that changes nothing
 removes it.
@@ -39,7 +39,14 @@ Then it checks, in order:
 8. After an agent restart the labels are still there and enforced.
 9. With the operator stopped, a new allocation stays in `init` and reaches nothing; existing ones keep working; when the
    operator starts it catches up.
-10. In steady state the operator writes nothing, and the event stream is connected.
+10. Policy sync: a policy variable becomes a file the agent accepts and enforces; the node acknowledges the revision; a
+    document for another namespace, or with a denied rule field, is refused while the previous version stays enforced;
+    deleting the variable removes the file and the access; hand-placed files are left alone.
+11. In steady state the operator writes nothing, and the event stream is connected.
+
+Reachability is probed with `curl` from inside each allocation's network namespace. "Dropped" means ten attempts in a
+row failed. `nomad alloc exec` is not used for this: its exit status turned out not to be reliable enough to assert on,
+in both directions.
 
 ### Running it
 
@@ -74,7 +81,8 @@ The script prints `PASS` or `FAIL` per check and exits non-zero if any check fai
 
 - More than one node (tunnels, encryption between nodes).
 - Egress to the internet, DNS, and L7 policy.
-- Orphan endpoints.
+- Orphan endpoints, and untrusted namespaces.
+- Nomad ACLs (the dev agent runs without them).
 - Kernel differences: the VM's kernel is not your nodes' kernel.
 
 Run your own reachability checks on a staging node before a production upgrade.
