@@ -1,0 +1,18 @@
+/dist/
+/bin/
+*.test
+*.out
+coverage.*
+.DS_Store
+.idea/
+.vscode/
+*.swp
+# Never commit credentials or local settings.
+.env
+.env.*
+*.pem
+*.key
+*.token
+*token*
+!internal/**/*.go
+.claude/

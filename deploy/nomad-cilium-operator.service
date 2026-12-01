@@ -1,0 +1,33 @@
+[Unit]
+Description=nomad-cilium-operator: label Cilium endpoints from Nomad job metadata
+Documentation=https://github.com/dotlabshq/nomad-cilium-operator
+# Start after the Cilium agent and Nomad when they are systemd units on this
+# host. The operator also waits and retries by itself.
+After=network-online.target docker.service nomad.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/nomad-cilium-operator/env
+ExecStart=/usr/local/bin/nomad-cilium-operator
+Restart=always
+RestartSec=2
+
+# It needs root for the agent socket, and nothing else.
+User=root
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

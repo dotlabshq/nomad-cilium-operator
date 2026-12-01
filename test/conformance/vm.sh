@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# Conformance test: Nomad + etcd + Cilium (no Kubernetes) + the operator on one
+# throwaway Linux machine. Run as root INSIDE a disposable VM, never on a host
+# you care about: it installs packages, starts privileged containers and
+# changes the machine's networking.
+#
+#   sudo OPERATOR_BIN=/path/to/nomad-cilium-operator ./vm.sh        # run
+#   sudo ./vm.sh down                                               # stop everything
+#
+# Versions can be overridden: CILIUM_IMAGE, ETCD_IMAGE, NOMAD_VERSION,
+# CNI_PLUGINS_VERSION. The script exits non-zero when a check fails.
+set -uo pipefail
+
+CILIUM_IMAGE=${CILIUM_IMAGE:-quay.io/cilium/cilium:v1.20.5}
+ETCD_IMAGE=${ETCD_IMAGE:-quay.io/coreos/etcd:v3.5.17}
+NOMAD_VERSION=${NOMAD_VERSION:-latest}
+CNI_PLUGINS_VERSION=${CNI_PLUGINS_VERSION:-v1.6.2}
+APP_IMAGE=${APP_IMAGE:-busybox:1.36.1}
+POD_RANGE=${POD_RANGE:-10.250.1.0/24}
+DEVICE=${DEVICE:-$(ip -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')}
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+W=/opt/nco-conformance
+POLICIES=$W/policies
+export NOMAD_ADDR=http://127.0.0.1:4646
+
+[ "$(id -u)" = 0 ] || { echo "run as root, inside a throwaway VM"; exit 2; }
+
+down() {
+  nomad job stop -purge acme-api acme-client globex-client nolabel late >/dev/null 2>&1
+  sleep 2
+  pkill -f "$W/bin/nomad-cilium-operator" 2>/dev/null
+  pkill -x nomad 2>/dev/null
+  docker rm -f nco-cilium nco-etcd >/dev/null 2>&1
+  echo "stopped"
+}
+if [ "${1:-}" = down ]; then down; exit 0; fi
+
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS+1)); echo "  PASS  $*"; }
+bad()  { FAIL=$((FAIL+1)); echo "  FAIL  $*"; }
+check() { # check "<description>" <command...>
+  local d=$1; shift
+  if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi
+}
+section() { echo; echo "== $*"; }
+retry() { # retry <seconds> <command...>
+  local n=$1; shift
+  for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done
+  return 1
+}
+
+cilium() { docker exec nco-cilium cilium-dbg "$@"; }
+alloc_of() { nomad job allocs -json "$1" | jq -r '[.[] | select(.ClientStatus=="running")][0].ID'; }
+ip_of() { nomad operator api "/v1/allocation/$1" | jq -r '.NetworkStatus.Address'; }
+ep_labels() { # endpoint labels of an allocation, one per line
+  cilium endpoint list -o json | jq -r --arg a "$1" \
+    '.[] | select((.status["external-identifiers"]["cni-attachment-id"] // "") | startswith($a)) | .status.labels["security-relevant"][]'
+}
+has_label() { ep_labels "$1" | grep -qxF "$2"; }
+no_label() { ! has_label "$1" "$2"; }
+reach() { nomad alloc exec -task app "$1" wget -q -T 3 -O /dev/null "http://$2:8080/"; }
+blocked() { ! reach "$1" "$2"; }
+metric() { curl -fsS http://127.0.0.1:9477/metrics | grep -F "$1"; }
+
+run_job() { # run_job <job> [tenant] [app]
+  local job=$1 tenant=${2:-} app=${3:-} meta=""
+  [ -n "$tenant" ] && meta="tenant = \"$tenant\""
+  [ -n "$app" ] && meta="$meta
+      app = \"$app\""
+  cat > "$W/$job.nomad.hcl" <<HCL
+job "$job" {
+  type = "service"
+  group "app" {
+    meta {
+      $meta
+    }
+    network { mode = "cni/cilium" }
+    task "app" {
+      driver = "docker"
+      config {
+        image   = "$APP_IMAGE"
+        command = "/bin/sh"
+        args    = ["-c", "mkdir -p /www && echo $job > /www/index.html && exec httpd -f -p 8080 -h /www"]
+      }
+      resources {
+        cpu    = 50
+        memory = 32
+      }
+    }
+  }
+}
+HCL
+  nomad job run -detach "$W/$job.nomad.hcl" >/dev/null
+}
+
+start_operator() {
+  NCO_META_KEYS=tenant,app NCO_META_FROM=group NCO_REQUIRED_KEYS=tenant \
+  NCO_K8S_NAMESPACE_FROM=meta:tenant NCO_CLUSTER_NAME=conformance \
+    nohup "$W/bin/nomad-cilium-operator" >>"$W/operator.log" 2>&1 &
+}
+
+start_agent() {
+  docker rm -f nco-cilium >/dev/null 2>&1
+  docker run -d --name nco-cilium --privileged --network host --pid host \
+    -v /sys/fs/bpf:/sys/fs/bpf:shared -v /sys/fs/cgroup:/sys/fs/cgroup -v /var/run/cilium:/var/run/cilium \
+    -v /lib/modules:/lib/modules:ro -v /run/xtables.lock:/run/xtables.lock \
+    -v "$W/etc:/etc/nco:ro" -v "$POLICIES:/etc/nco-policies:ro" \
+    "$CILIUM_IMAGE" cilium-agent \
+      --enable-k8s=false \
+      --kvstore=etcd --kvstore-opt=etcd.config=/etc/nco/etcd.yaml --identity-allocation-mode=kvstore \
+      --ipam=kubernetes --ipv4-range="$POD_RANGE" --enable-ipv6=false \
+      --routing-mode=tunnel --tunnel-protocol=vxlan \
+      --devices="$DEVICE" --enable-ipv4-masquerade --enable-bpf-masquerade=false \
+      --cluster-name=conformance \
+      --enable-policy=always \
+      --static-cnp-path=/etc/nco-policies >/dev/null
+  retry 120 cilium status --brief
+}
+
+# ---------------------------------------------------------------- setup
+section "setup"
+ARCH=$(dpkg --print-architecture)
+mkdir -p "$W/bin" "$W/etc" "$POLICIES" /opt/cni/bin /opt/cni/config /var/run/cilium
+: > "$W/operator.log"
+
+if ! command -v docker >/dev/null || ! command -v jq >/dev/null || ! command -v unzip >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y -qq docker.io jq unzip curl iproute2 >/dev/null
+fi
+systemctl start docker 2>/dev/null || service docker start 2>/dev/null
+retry 30 docker info || { echo "docker does not start"; exit 1; }
+mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
+
+if ! command -v nomad >/dev/null; then
+  v=$NOMAD_VERSION
+  [ "$v" = latest ] && v=$(curl -fsS https://checkpoint-api.hashicorp.com/v1/check/nomad | jq -r .current_version)
+  curl -fsSL -o /tmp/nomad.zip "https://releases.hashicorp.com/nomad/${v}/nomad_${v}_linux_${ARCH}.zip"
+  unzip -oq /tmp/nomad.zip nomad -d /usr/local/bin
+fi
+if [ ! -x /opt/cni/bin/portmap ]; then
+  curl -fsSL "https://github.com/containernetworking/plugins/releases/download/${CNI_PLUGINS_VERSION}/cni-plugins-linux-${ARCH}-${CNI_PLUGINS_VERSION}.tgz" \
+    | tar -xz -C /opt/cni/bin
+fi
+
+[ -n "${OPERATOR_BIN:-}" ] && install -m 0755 "$OPERATOR_BIN" "$W/bin/nomad-cilium-operator"
+[ -x "$W/bin/nomad-cilium-operator" ] || { echo "set OPERATOR_BIN to a linux/$ARCH build of the operator"; exit 2; }
+
+down >/dev/null 2>&1
+rm -f "$POLICIES"/*
+
+docker pull -q "$ETCD_IMAGE" >/dev/null; docker pull -q "$CILIUM_IMAGE" >/dev/null || { echo "cannot pull $CILIUM_IMAGE"; exit 1; }
+docker run -d --name nco-etcd --network host "$ETCD_IMAGE" etcd --name conformance --data-dir /tmp/etcd \
+  --listen-client-urls http://127.0.0.1:2379 --advertise-client-urls http://127.0.0.1:2379 \
+  --listen-peer-urls http://127.0.0.1:2380 --initial-advertise-peer-urls http://127.0.0.1:2380 \
+  --initial-cluster conformance=http://127.0.0.1:2380 >/dev/null
+printf 'endpoints:\n- http://127.0.0.1:2379\n' > "$W/etc/etcd.yaml"
+
+cp "$HERE"/policies/*.yaml "$POLICIES"/
+start_agent || { echo "the Cilium agent does not become ready"; docker logs --tail 40 nco-cilium; exit 1; }
+docker cp nco-cilium:/opt/cni/bin/cilium-cni /opt/cni/bin/cilium-cni
+cat > /opt/cni/config/cilium.conflist <<'JSON'
+{
+  "cniVersion": "0.3.1",
+  "name": "cilium",
+  "plugins": [
+    { "type": "cilium-cni", "enable-debug": false },
+    { "type": "portmap", "capabilities": { "portMappings": true }, "snat": true }
+  ]
+}
+JSON
+
+cat > "$W/etc/nomad.hcl" <<'HCL'
+client {
+  cni_path       = "/opt/cni/bin"
+  cni_config_dir = "/opt/cni/config"
+}
+HCL
+nohup nomad agent -dev -config "$W/etc/nomad.hcl" >"$W/nomad.log" 2>&1 &
+retry 60 nomad node status -self || { echo "nomad does not start"; tail -20 "$W/nomad.log"; exit 1; }
+retry 30 sh -c 'nomad node status -self -json | jq -e ".Attributes[\"plugins.cni.version.cilium-cni\"]"' \
+  || { echo "nomad does not see the cilium CNI plugin"; exit 1; }
+docker pull -q "$APP_IMAGE" >/dev/null
+
+echo "cilium: $(cilium version 2>/dev/null | head -1)"
+echo "nomad:  $(nomad version | head -1)"
+echo "kernel: $(uname -r)  arch: $ARCH  device: $DEVICE"
+
+# ---------------------------------------------------------------- checks
+section "1. an endpoint is born with reserved:init and stays there without the operator"
+run_job acme-api acme api
+retry 60 sh -c '[ "$(nomad job allocs -json acme-api | jq -r ".[0].ClientStatus")" = running ]'
+API=$(alloc_of acme-api)
+check "the endpoint carries the alloc id as cni-attachment-id" retry 20 sh -c "[ -n \"\$(docker exec nco-cilium cilium-dbg endpoint list -o json | jq -r '.[].status[\"external-identifiers\"][\"cni-attachment-id\"] // empty' | grep '^$API')\" ]"
+check "it has reserved:init" has_label "$API" reserved:init
+sleep 3
+check "it still has reserved:init after 3 s (nothing else labels it)" has_label "$API" reserved:init
+
+section "2. the operator labels it and init goes away"
+start_operator
+check "label nomad:tenant=acme" retry 15 has_label "$API" nomad:tenant=acme
+check "label nomad:app=api" has_label "$API" nomad:app=api
+check "namespace label from the tenant" has_label "$API" k8s:io.kubernetes.pod.namespace=acme
+check "cluster label" has_label "$API" k8s:io.cilium.k8s.policy.cluster=conformance
+check "reserved:init is gone" retry 10 no_label "$API" reserved:init
+
+section "3. a new allocation is labelled while the operator runs"
+run_job acme-client acme client
+run_job globex-client globex client
+run_job nolabel
+for j in acme-client globex-client nolabel; do
+  retry 60 sh -c "[ \"\$(nomad job allocs -json $j | jq -r '.[0].ClientStatus')\" = running ]"
+done
+ACLIENT=$(alloc_of acme-client); GCLIENT=$(alloc_of globex-client); NOLABEL=$(alloc_of nolabel)
+check "acme-client labelled" retry 15 has_label "$ACLIENT" nomad:tenant=acme
+check "globex-client labelled with its own namespace" retry 15 has_label "$GCLIENT" k8s:io.kubernetes.pod.namespace=globex
+check "init gone on both" retry 10 sh -c "! docker exec nco-cilium cilium-dbg endpoint list -o json | jq -r '.[] | select((.status[\"external-identifiers\"][\"cni-attachment-id\"] // \"\") | (startswith(\"$ACLIENT\") or startswith(\"$GCLIENT\"))) | .status.labels[\"security-relevant\"][]' | grep -qx reserved:init"
+echo "  label latency: $(metric 'label_latency_seconds_sum' | awk '{print $2}') s over $(metric 'label_latency_seconds_count' | awk '{print $2}') endpoints (first one waited for the operator to start)"
+
+section "4. fail closed: a job without the required key stays in init"
+sleep 3
+check "nolabel keeps reserved:init" has_label "$NOLABEL" reserved:init
+check "nolabel has no tenant label" sh -c "! docker exec nco-cilium cilium-dbg endpoint list -o json | jq -r '.[] | select((.status[\"external-identifiers\"][\"cni-attachment-id\"] // \"\") | startswith(\"$NOLABEL\")) | .status.labels[\"security-relevant\"][]' | grep -q '^nomad:'"
+check "the operator reports one invalid endpoint" sh -c "curl -fsS http://127.0.0.1:9477/metrics | grep -qx 'nomad_cilium_operator_endpoints{state=\"invalid\"} 1'"
+
+section "5. policy by identity (static policy files, explicit label source)"
+API_IP=$(ip_of "$API"); ACLIENT_IP=$(ip_of "$ACLIENT")
+echo "  acme-api $API_IP, acme-client $ACLIENT_IP"
+check "acme/client -> acme/api is open" retry 20 reach "$ACLIENT" "$API_IP"
+check "globex/client -> acme/api is dropped (same app label, other namespace)" blocked "$GCLIENT" "$API_IP"
+check "unlabelled (init) -> acme/api is dropped" blocked "$NOLABEL" "$API_IP"
+check "acme/api -> acme/client is dropped (one-way allow)" blocked "$API" "$ACLIENT_IP"
+
+section "6. the static policy directory follows deletes and renames"
+mv "$POLICIES/acme.yaml" "$W/acme.yaml.off"
+check "policy file removed: acme/client -> acme/api becomes dropped" retry 30 blocked "$ACLIENT" "$API_IP"
+cp "$W/acme.yaml.off" "$POLICIES/.acme.yaml.tmp" && mv "$POLICIES/.acme.yaml.tmp" "$POLICIES/acme.yaml"
+check "policy file put back with a rename: open again" retry 30 reach "$ACLIENT" "$API_IP"
+
+section "7. reschedule: new address, same labels"
+OLD_IP=$API_IP
+nomad alloc stop -detach "$API" >/dev/null
+retry 60 sh -c "a=\$(nomad job allocs -json acme-api | jq -r '[.[] | select(.ClientStatus==\"running\")][0].ID'); [ -n \"\$a\" ] && [ \"\$a\" != null ] && [ \"\$a\" != \"$API\" ]"
+API=$(alloc_of acme-api); API_IP=$(ip_of "$API")
+echo "  acme-api moved $OLD_IP -> $API_IP"
+check "the new allocation is labelled" retry 15 has_label "$API" nomad:app=api
+check "acme/client -> new acme/api is open" retry 20 reach "$ACLIENT" "$API_IP"
+check "globex/client -> new acme/api is dropped" blocked "$GCLIENT" "$API_IP"
+
+section "8. agent restart: labels are restored and enforced"
+docker restart nco-cilium >/dev/null
+retry 120 cilium status --brief
+check "labels still there after the agent restart" retry 30 has_label "$API" nomad:tenant=acme
+check "init did not come back" no_label "$API" reserved:init
+check "acme/client -> acme/api is open" retry 30 reach "$ACLIENT" "$API_IP"
+check "globex/client -> acme/api is dropped" blocked "$GCLIENT" "$API_IP"
+
+section "9. operator down: new allocations wait in init; it catches up on start"
+pkill -f "$W/bin/nomad-cilium-operator"; sleep 1
+run_job late acme client
+retry 60 sh -c '[ "$(nomad job allocs -json late | jq -r ".[0].ClientStatus")" = running ]'
+LATE=$(alloc_of late)
+sleep 3
+check "with the operator down the new endpoint stays in init" has_label "$LATE" reserved:init
+check "and it reaches nothing" blocked "$LATE" "$API_IP"
+check "existing endpoints keep working" reach "$ACLIENT" "$API_IP"
+start_operator
+check "after the operator starts it is labelled" retry 15 has_label "$LATE" nomad:tenant=acme
+check "and init is gone" retry 10 no_label "$LATE" reserved:init
+check "and it reaches acme/api" retry 20 reach "$LATE" "$API_IP"
+
+section "10. the operator is quiet in steady state"
+sleep 5
+A1=$(metric 'labels_applied_total' | awk '{s+=$2} END {print s+0}')
+sleep 5
+A2=$(metric 'labels_applied_total' | awk '{s+=$2} END {print s+0}')
+check "no label writes in 5 s of steady state ($A1 -> $A2)" [ "$A1" = "$A2" ]
+check "the event stream is connected" sh -c "curl -fsS http://127.0.0.1:9477/metrics | grep -qx 'nomad_cilium_operator_event_stream_connected 1'"
+
+section "result"
+echo "  $PASS passed, $FAIL failed"
+echo "  operator log: $W/operator.log    stop everything: sudo $0 down"
+[ "$FAIL" = 0 ]

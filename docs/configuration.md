@@ -1,0 +1,129 @@
+# Configuration
+
+The operator takes no flags and no config file. Every setting is an environment variable. An invalid value stops it at
+start with a message that names the variable.
+
+## Cilium
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_CILIUM_SOCKET` | `/var/run/cilium/cilium.sock` | The agent's API socket. |
+| `NCO_CLUSTER_NAME` | `default` | Written as `k8s:io.cilium.k8s.policy.cluster`. It must equal the agent's `--cluster-name`, or no policy selects the endpoint. |
+
+## Nomad
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NOMAD_ADDR` | `http://127.0.0.1:4646` | Nomad's HTTP API. Prefer the local client agent. |
+| `NOMAD_TOKEN` | (none) | ACL token. |
+| `NCO_NOMAD_TOKEN_FILE` | (none) | File that holds the token. It wins over `NOMAD_TOKEN`. Prefer this: a file can be `0400 root`, an environment variable shows up in process listings. |
+| `NOMAD_NAMESPACE` | `*` | Namespace to read allocations and events from. |
+| `NOMAD_CACERT` | (none) | CA certificate file, for an HTTPS `NOMAD_ADDR`. |
+| `NCO_NODE_ID` | (asked from the agent) | The Nomad node id of this host. Set it only when `NOMAD_ADDR` is not this host's client agent. |
+
+The token needs to read allocations and their jobs (`read-job` in the namespaces you use) and, when `NCO_NODE_ID` is not
+set, `agent:read` for the local agent. It needs no write permission.
+
+## Which meta becomes labels
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_META_KEYS` | (none) | Exact meta keys, comma-separated: `tenant,app`. |
+| `NCO_META_PREFIX` | (none) | Every meta key that starts with this: `net.`. Can be combined with `NCO_META_KEYS`. |
+| `NCO_META_FROM` | `job,group` | `job`, `group` or `job,group`. With both, a group key overrides the job key. |
+| `NCO_LABEL_SOURCE` | `nomad` | The label source: labels are written as `<source>:<key>=<value>`. Lowercase letters, digits and dashes. `reserved`, `k8s` and `any` are refused. |
+| `NCO_BUILTIN_LABELS` | `true` | Also write `nomad.job-id`, `nomad.namespace` and `nomad.task-group`. A job or group name that is not a valid label value is skipped. |
+
+A closed list (`NCO_META_KEYS`) is safer than a prefix. Each distinct set of labels is one Cilium identity, so do not
+select keys with many values (versions, build ids, timestamps).
+
+## Validation
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_REQUIRED_KEYS` | (none) | Meta keys that must be present and non-empty. |
+| `NCO_ALLOWED_VALUES` | (none) | Allowed values per key: `tier=front\|back;egress=none\|public`. |
+
+Always checked, for every selected key:
+
+- the value is a valid Kubernetes label value: at most 63 characters, letters and digits, with `-`, `_` and `.` inside;
+- the key can be a label key.
+
+If any check fails, the endpoint is **not labelled at all**. A new endpoint then keeps `reserved:init`. This is on
+purpose: a half-labelled endpoint would get an identity that policies were not written for.
+
+## Trusted namespaces
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_TRUSTED_NAMESPACES` | (none: every namespace) | Nomad namespaces whose jobs may set labels, comma-separated. |
+| `NCO_UNTRUSTED_LABEL` | `untrusted=true` | The one label written on endpoints of allocations from any other namespace, as `<source>:<key>=<value>`. `off` leaves them in `reserved:init`. |
+
+Use this when only some namespaces are restricted to a trusted submitter (a deploy service, a platform team). Meta from
+a job in any other namespace is ignored, whatever it says. Its endpoint gets only the marker label: no namespace label,
+no cluster label, none of its meta. Policy selectors require a namespace label, so no policy can select such an endpoint,
+and with `--enable-policy=always` it reaches nothing. The marker gives it its own identity, so flow logs show
+"untrusted" rather than "still waiting for labels".
+
+This relies on the agent running with `--enable-policy=always`. In Cilium's default enforcement mode an endpoint that no
+policy selects is allowed everything.
+
+## Kubernetes-shaped labels
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_K8S_NAMESPACE_FROM` | `nomad-namespace` | Where `k8s:io.kubernetes.pod.namespace` comes from. |
+
+Values:
+
+- `nomad-namespace`: the allocation's Nomad namespace.
+- `meta:<key>`: a meta key, for example `meta:tenant`. The key does not have to be in `NCO_META_KEYS`.
+- `static:<value>`: one fixed namespace for every endpoint.
+- `off`: do not write the namespace and cluster labels. Policies loaded through `--static-cnp-path` will then select
+  nothing; use this only if you know your setup does not need them.
+
+The namespace must be a DNS-1123 label: lowercase letters, digits and `-`, at most 63 characters. Otherwise the endpoint
+is not labelled.
+
+## Loop
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_POLL_INTERVAL` | `1s` | How often the local endpoints are listed. This bounds the `reserved:init` window. |
+| `NCO_RESYNC_INTERVAL` | `5m` | How often the allocation cache is dropped and everything is compared again. |
+| `NCO_EVENTS` | `true` | Follow Nomad's event stream. With `false`, a meta change on a running allocation is seen at the next resync. |
+
+## Orphans
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_ORPHAN_GRACE` | `10m` | How long an endpoint's allocation must be gone or terminal before the endpoint counts as an orphan. |
+| `NCO_ORPHAN_DELETE` | `false` | Delete orphans. With `false` they are only reported. |
+
+## Observability
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_METRICS_ADDR` | `127.0.0.1:9477` | Listen address for `/metrics`. `off` disables it. Do not bind it to an address workloads can reach. |
+| `NCO_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs are JSON on stdout. The token is never logged. |
+
+## Example: tenants and apps
+
+```sh
+NCO_META_KEYS=tenant,app
+NCO_META_FROM=group
+NCO_REQUIRED_KEYS=tenant,app
+NCO_K8S_NAMESPACE_FROM=meta:tenant
+NCO_CLUSTER_NAME=prod
+NCO_BUILTIN_LABELS=false
+NCO_NOMAD_TOKEN_FILE=/etc/nomad-cilium-operator/nomad-token
+```
+
+A job with `meta { tenant = "acme", app = "api" }` gets:
+
+```
+nomad:tenant=acme
+nomad:app=api
+k8s:io.kubernetes.pod.namespace=acme
+k8s:io.cilium.k8s.policy.cluster=prod
+```

@@ -1,0 +1,19 @@
+# Tenant "acme". A namespaced policy: every selector in it is confined to the
+# namespace, which is the tenant.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: api-accepts-client
+  namespace: acme
+spec:
+  endpointSelector:
+    matchLabels:
+      "nomad:app": api
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            "nomad:app": client
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP

@@ -1,0 +1,11 @@
+# Every labelled endpoint may send to any endpoint. Isolation in this test is
+# therefore proven on the receiving side, by the ingress rules.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: egress-to-endpoints
+spec:
+  endpointSelector: {}
+  egress:
+    - toEntities:
+        - cluster
