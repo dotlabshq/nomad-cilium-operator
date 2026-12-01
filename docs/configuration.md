@@ -53,21 +53,53 @@ Always checked, for every selected key:
 If any check fails, the endpoint is **not labelled at all**. A new endpoint then keeps `reserved:init`. This is on
 purpose: a half-labelled endpoint would get an identity that policies were not written for.
 
-## Trusted namespaces
+## Trusted namespaces and profiles
+
+Use these when only some Nomad namespaces are restricted to trusted submitters (a deploy service, a platform team). Meta
+from a job in any other namespace is ignored, whatever it says.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `NCO_TRUSTED_NAMESPACES` | (none: every namespace) | Nomad namespaces whose jobs may set labels, comma-separated. |
+| `NCO_TRUSTED_NAMESPACES` | (none: every namespace) | Nomad namespaces whose jobs may set labels, with the top-level rules. |
+| `NCO_PROFILES` | (none) | Instead: named groups of namespaces, each with its own rules (below). Do not combine with `NCO_TRUSTED_NAMESPACES`. |
 | `NCO_UNTRUSTED_LABEL` | `untrusted=true` | The one label written on endpoints of allocations from any other namespace, as `<source>:<key>=<value>`. `off` leaves them in `reserved:init`. |
 
-Use this when only some namespaces are restricted to a trusted submitter (a deploy service, a platform team). Meta from
-a job in any other namespace is ignored, whatever it says. Its endpoint gets only the marker label: no namespace label,
-no cluster label, none of its meta. Policy selectors require a namespace label, so no policy can select such an endpoint,
-and with `--enable-policy=always` it reaches nothing. The marker gives it its own identity, so flow logs show
-"untrusted" rather than "still waiting for labels".
+An untrusted endpoint gets only the marker label: no namespace label, no cluster label, none of its meta. Policy
+selectors require a namespace label, so no policy can select it, and with `--enable-policy=always` it reaches nothing.
+The marker gives it its own identity, so flow logs show "untrusted" rather than "still waiting for labels". This relies on
+the agent running with `--enable-policy=always`: in Cilium's default enforcement mode an endpoint that no policy selects
+is allowed everything.
 
-This relies on the agent running with `--enable-policy=always`. In Cilium's default enforcement mode an endpoint that no
-policy selects is allowed everything.
+### Profiles
+
+A profile is a set of Nomad namespaces with their own label rules. Typical use: application jobs in one namespace, written
+by a deploy service, and platform jobs (an edge proxy, monitoring) in another, written by the platform team, with keys
+the applications must never be able to set.
+
+```sh
+NCO_PROFILES=apps,platform
+
+NCO_PROFILE_APPS_NAMESPACES=apps                    # takes the top-level rules
+
+NCO_PROFILE_PLATFORM_NAMESPACES=platform
+NCO_PROFILE_PLATFORM_META_KEYS=role
+NCO_PROFILE_PLATFORM_REQUIRED_KEYS=role
+NCO_PROFILE_PLATFORM_ALLOWED_VALUES=role=edge|monitoring
+NCO_PROFILE_PLATFORM_LABEL_SOURCE=platform
+NCO_PROFILE_PLATFORM_K8S_NAMESPACE_FROM=static:platform
+```
+
+- `NCO_PROFILE_<NAME>_NAMESPACES` is required. A Nomad namespace can be in one profile only. Names are lowercase letters,
+  digits and `_`; the variable uses the name in upper case.
+- Each profile starts from the top-level rules and can override any of: `META_KEYS`, `META_PREFIX`, `META_FROM`,
+  `REQUIRED_KEYS`, `ALLOWED_VALUES`, `LABEL_SOURCE`, `BUILTIN_LABELS`, `K8S_NAMESPACE_FROM`, as
+  `NCO_PROFILE_<NAME>_<SETTING>`. The cluster name is shared.
+- With profiles set, a namespace that no profile lists is untrusted.
+
+**Give the privileged profile its own label source.** In the example a platform job gets `platform:role=edge`, and a
+policy that selects `"platform:role": edge` can only ever match an endpoint in the `platform` namespace: the application
+profile writes only the `nomad` source, whatever meta an application job carries. A separate key list alone also works,
+but a separate source makes the boundary visible in every policy.
 
 ## Kubernetes-shaped labels
 

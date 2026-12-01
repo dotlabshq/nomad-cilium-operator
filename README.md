@@ -128,6 +128,7 @@ Everything is set through environment variables. The common ones:
 | `NCO_REQUIRED_KEYS` | (none) | Keys that must be present, or the endpoint is not labelled. |
 | `NCO_ALLOWED_VALUES` | (none) | `key=a\|b;other=x\|y`: a value outside the list means the endpoint is not labelled. |
 | `NCO_TRUSTED_NAMESPACES` | (all) | Nomad namespaces whose jobs may set labels. Others get only a marker label. |
+| `NCO_PROFILES` | (none) | Groups of Nomad namespaces with their own label rules (for example apps and platform). |
 | `NCO_LABEL_SOURCE` | `nomad` | Source of the written labels (`nomad:key=value`). |
 | `NCO_K8S_NAMESPACE_FROM` | `nomad-namespace` | What the Kubernetes-shaped namespace label is: `nomad-namespace`, `meta:<key>`, `static:<value>` or `off`. |
 | `NCO_CLUSTER_NAME` | `default` | Must equal the agent's `--cluster-name`. |

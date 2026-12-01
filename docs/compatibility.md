@@ -8,7 +8,7 @@ that each point can be checked again on every Cilium upgrade.
 
 | Cilium | Nomad | State |
 |---|---|---|
-| 1.20.5 | 2.1.1 | The [conformance test](testing.md) passes (49 checks, one node, arm64, kernel 7.2). |
+| 1.20.5 | 2.1.1 | The [conformance test](testing.md) passes (57 checks, one node, arm64, kernel 7.2). Also run on two amd64 nodes with WireGuard and Nomad ACLs (labelling only). |
 | older | | Not tested. Before 1.16 the allocation id was in `container-id`; the operator still reads that field as a fallback. |
 
 The points below were first read from the v1.20.5 source and are each exercised by the conformance test.

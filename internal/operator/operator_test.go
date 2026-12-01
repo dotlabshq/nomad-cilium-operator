@@ -515,3 +515,87 @@ func TestAnEndpointThatBecomesUntrustedLosesItsLabels(t *testing.T) {
 		t.Errorf("labels = %v, want only the marker", got)
 	}
 }
+
+// The edge-proxy case: platform jobs have their own namespace, keys and label
+// source. An app cannot claim the platform identity, even with the same meta.
+func TestProfilesKeepPlatformAndAppLabelsApart(t *testing.T) {
+	const allocC = "33333333-3333-3333-3333-333333333333"
+	a, n := &fakeAgent{}, &fakeNomad{}
+	a.add(1, allocA) // the edge proxy, in the platform namespace
+	a.add(2, allocB) // an app that copies the proxy's meta
+	a.add(3, allocC) // an app in a namespace no profile lists
+	edgeMeta := map[string]string{"role": "edge", "tenant": "acme", "app": "api"}
+	n.set(allocA, edgeMeta, false)
+	n.set(allocB, edgeMeta, false)
+	n.set(allocC, edgeMeta, false)
+	n.mu.Lock()
+	for id, ns := range map[string]string{allocA: "platform", allocB: "apps", allocC: "default"} {
+		x := n.allocs[id]
+		x.Namespace = ns
+		n.allocs[id] = x
+	}
+	n.mu.Unlock()
+	o, reg := newOp(t, map[string]string{
+		"NCO_PROFILES":                            "apps,platform",
+		"NCO_PROFILE_APPS_NAMESPACES":             "apps",
+		"NCO_PROFILE_PLATFORM_NAMESPACES":         "platform",
+		"NCO_PROFILE_PLATFORM_META_KEYS":          "role",
+		"NCO_PROFILE_PLATFORM_REQUIRED_KEYS":      "role",
+		"NCO_PROFILE_PLATFORM_ALLOWED_VALUES":     "role=edge",
+		"NCO_PROFILE_PLATFORM_LABEL_SOURCE":       "platform",
+		"NCO_PROFILE_PLATFORM_K8S_NAMESPACE_FROM": "static:platform",
+	}, a, n)
+
+	o.Pass(context.Background(), TriggerTick)
+
+	edge := []string{
+		"k8s:io.cilium.k8s.policy.cluster=test",
+		"k8s:io.kubernetes.pod.namespace=platform",
+		"platform:role=edge",
+	}
+	if got := a.labelsOf(1); !labels.Equal(got, edge) {
+		t.Errorf("edge proxy labels = %v, want %v", got, edge)
+	}
+	if got := a.labelsOf(2); !labels.Equal(got, wantA) {
+		t.Errorf("app labels = %v, want %v (no role label, no platform source)", got, wantA)
+	}
+	if got := a.labelsOf(3); !labels.Equal(got, []string{"nomad:untrusted=true"}) {
+		t.Errorf("unlisted namespace labels = %v, want only the marker", got)
+	}
+	if !metric(reg, `nomad_cilium_operator_endpoints{state="labelled"} 2`) ||
+		!metric(reg, `nomad_cilium_operator_endpoints{state="untrusted"} 1`) {
+		t.Error("endpoint state metrics are wrong")
+	}
+
+	// Steady state: labels of both sources are recognised as the operator's
+	// own, so nothing is rewritten.
+	patches := a.patches
+	o.Pass(context.Background(), TriggerTick)
+	if a.patches != patches {
+		t.Errorf("steady state patched %d times", a.patches-patches)
+	}
+}
+
+func TestPlatformProfileRefusesAValueOutsideItsList(t *testing.T) {
+	a, n := &fakeAgent{}, &fakeNomad{}
+	a.add(1, allocA)
+	n.set(allocA, map[string]string{"role": "admin"}, false)
+	n.mu.Lock()
+	x := n.allocs[allocA]
+	x.Namespace = "platform"
+	n.allocs[allocA] = x
+	n.mu.Unlock()
+	o, _ := newOp(t, map[string]string{
+		"NCO_PROFILES":                            "platform",
+		"NCO_PROFILE_PLATFORM_NAMESPACES":         "platform",
+		"NCO_PROFILE_PLATFORM_META_KEYS":          "role",
+		"NCO_PROFILE_PLATFORM_REQUIRED_KEYS":      "role",
+		"NCO_PROFILE_PLATFORM_ALLOWED_VALUES":     "role=edge",
+		"NCO_PROFILE_PLATFORM_K8S_NAMESPACE_FROM": "static:platform",
+	}, a, n)
+
+	o.Pass(context.Background(), TriggerTick)
+	if got := a.labelsOf(1); !labels.Equal(got, []string{labels.Init}) {
+		t.Errorf("labels = %v, want only reserved:init", got)
+	}
+}

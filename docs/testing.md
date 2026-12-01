@@ -42,7 +42,9 @@ Then it checks, in order:
 10. Policy sync: a policy variable becomes a file the agent accepts and enforces; the node acknowledges the revision; a
     document for another namespace, or with a denied rule field, is refused while the previous version stays enforced;
     deleting the variable removes the file and the access; hand-placed files are left alone.
-11. In steady state the operator writes nothing, and the event stream is connected.
+11. Profiles: a job in a platform namespace gets labels with the platform profile's own key and source; an application
+    job with the same meta does not; a clusterwide rule that selects the platform source admits only the platform job.
+12. In steady state the operator writes nothing, and the event stream is connected.
 
 Reachability is probed with `curl` from inside each allocation's network namespace. "Dropped" means ten attempts in a
 row failed. `nomad alloc exec` is not used for this: its exit status turned out not to be reliable enough to assert on,
@@ -81,7 +83,7 @@ The script prints `PASS` or `FAIL` per check and exits non-zero if any check fai
 
 - More than one node (tunnels, encryption between nodes).
 - Egress to the internet, DNS, and L7 policy.
-- Orphan endpoints, and untrusted namespaces.
+- Orphan endpoints.
 - Nomad ACLs (the dev agent runs without them).
 - Kernel differences: the VM's kernel is not your nodes' kernel.
 

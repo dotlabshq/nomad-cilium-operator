@@ -304,7 +304,8 @@ func (o *Operator) reconcile(ctx context.Context, ep cilium.Endpoint, aid, trigg
 
 	labelled := "labelled"
 	var want []string
-	if !o.cfg.Trusted(c.alloc.Namespace) {
+	rules := o.cfg.RulesFor(c.alloc.Namespace)
+	if rules == nil {
 		// The job is in a namespace that may not set labels. Its meta is
 		// ignored. It gets one marker label and nothing else, so no policy
 		// written for real workloads selects it, and flow logs can tell it
@@ -316,7 +317,7 @@ func (o *Operator) reconcile(ctx context.Context, ep cilium.Endpoint, aid, trigg
 		}
 		want = []string{o.cfg.LabelSource + ":" + o.cfg.UntrustedLabel}
 	} else {
-		want, err = labels.Desired(o.cfg, c.alloc.Alloc)
+		want, err = labels.Desired(rules, c.alloc.Alloc)
 		if err != nil {
 			// Fail closed: an endpoint we cannot label correctly is left alone.
 			// A new endpoint keeps reserved:init, which default deny blocks.

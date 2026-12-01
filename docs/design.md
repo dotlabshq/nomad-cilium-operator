@@ -101,7 +101,7 @@ Consequences:
 | Cilium agent not running | Nothing to do: Nomad cannot create endpoints either. `agent_reachable` is 0. |
 | Nomad unreachable | Cached allocations are unaffected. Endpoints of unknown allocations stay in `init` (state `pending`). |
 | Required key missing, or a value that is not a valid label | The endpoint is not labelled (state `invalid`), logged once. |
-| Allocation in a namespace outside `NCO_TRUSTED_NAMESPACES` | Its meta is ignored. The endpoint gets only the marker label (state `untrusted`). |
+| Allocation in a namespace outside `NCO_TRUSTED_NAMESPACES` or every profile | Its meta is ignored. The endpoint gets only the marker label (state `untrusted`). |
 | Labels change on a running endpoint | The new labels are written (Nomad is the source of truth). It is logged and counted, because open connections keep the old identity until they close. |
 
 ## Orphan endpoints

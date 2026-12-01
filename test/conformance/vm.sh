@@ -27,7 +27,9 @@ export NOMAD_ADDR=http://127.0.0.1:4646
 [ "$(id -u)" = 0 ] || { echo "run as root, inside a throwaway VM"; exit 2; }
 
 down() {
-  nomad job stop -purge acme-api acme-client globex-client nolabel late >/dev/null 2>&1
+  nomad job stop -purge acme-api acme-client globex-client nolabel late fake-edge >/dev/null 2>&1
+  nomad job stop -purge -namespace platform edge >/dev/null 2>&1
+  curl -fsS -X DELETE "$NOMAD_ADDR/v1/var/nco/baseline/edge" >/dev/null 2>&1
   curl -fsS -X DELETE "$NOMAD_ADDR/v1/var/nco/tenants/acme/client-accepts-api" >/dev/null 2>&1
   sleep 2
   pkill -f "$W/bin/nomad-cilium-operator" 2>/dev/null
@@ -81,6 +83,37 @@ always_reach() { for _ in 1 2 3 4 5 6 7 8 9 10; do reach "$1" "$2" || return 1; 
 blocked() { never_reach "$1" "$2"; }
 metric() { curl -fsS http://127.0.0.1:9477/metrics | grep -F "$1"; }
 
+run_raw() { # run_raw <job> <namespace> <meta lines>
+  cat > "$W/$1.nomad.hcl" <<HCL
+job "$1" {
+  namespace = "$2"
+  type      = "service"
+  group "app" {
+    meta {
+      $3
+    }
+    network { mode = "cni/cilium" }
+    task "app" {
+      driver = "docker"
+      config {
+        image   = "$APP_IMAGE"
+        command = "/bin/sh"
+        args    = ["-c", "mkdir -p /www && echo $1 > /www/index.html && exec httpd -f -p 8080 -h /www"]
+      }
+      resources {
+        cpu    = 50
+        memory = 32
+      }
+    }
+  }
+}
+HCL
+  nomad job run -detach "$W/$1.nomad.hcl" >/dev/null 2>&1
+}
+running_in() { # running_in <namespace> <job>
+  retry 60 sh -c "[ \"\$(nomad job allocs -namespace $1 -json $2 | jq -r '[.[] | select(.ClientStatus==\"running\")] | length')\" -ge 1 ]"
+}
+
 run_job() { # run_job <job> [tenant] [app]
   local job=$1 tenant=${2:-} app=${3:-} meta=""
   [ -n "$tenant" ] && meta="tenant = \"$tenant\""
@@ -114,6 +147,10 @@ HCL
 
 start_operator() {
   NCO_META_KEYS=tenant,app NCO_META_FROM=group NCO_REQUIRED_KEYS=tenant \
+  NCO_PROFILES=apps,platform NCO_PROFILE_APPS_NAMESPACES=default \
+  NCO_PROFILE_PLATFORM_NAMESPACES=platform NCO_PROFILE_PLATFORM_META_KEYS=role \
+  NCO_PROFILE_PLATFORM_REQUIRED_KEYS=role NCO_PROFILE_PLATFORM_ALLOWED_VALUES=role=edge \
+  NCO_PROFILE_PLATFORM_LABEL_SOURCE=platform NCO_PROFILE_PLATFORM_K8S_NAMESPACE_FROM=static:platform \
   NCO_K8S_NAMESPACE_FROM=meta:tenant NCO_CLUSTER_NAME=conformance \
   NCO_POLICY_DIR="$POLICIES" NCO_POLICY_NAMESPACED_PATH=nco/tenants NCO_POLICY_CLUSTERWIDE_PATH=nco/baseline \
   NCO_POLICY_ACK_PATH=nco/ack NCO_POLICY_NAMESPACED_DENY_FIELDS=fromEntities,toEntities,toCIDR,toCIDRSet \
@@ -321,7 +358,34 @@ check "and acme/api -> acme/client is dropped again" retry 30 blocked "$API" "$A
 check "the agent did not complain about temporary files" sh -c "! docker logs nco-cilium 2>&1 | grep -q 'nco-tmp'"
 echo "  ack: $(ack)"
 
-section "11. the operator is quiet in steady state"
+section "11. profiles: a platform namespace with its own keys and label source"
+nomad namespace apply -description "platform jobs" platform >/dev/null
+run_raw edge platform 'role = "edge"'
+run_raw fake-edge default 'role = "edge"
+      tenant = "acme"
+      app = "other"'
+running_in platform edge; running_in default fake-edge
+EDGE=$(nomad job allocs -namespace platform -json edge | jq -r '[.[] | select(.ClientStatus=="running")][0].ID')
+FAKE=$(alloc_of fake-edge)
+check "the platform job gets platform:role=edge" retry 15 has_label "$EDGE" platform:role=edge
+check "and the static namespace label" has_label "$EDGE" k8s:io.kubernetes.pod.namespace=platform
+check "an app with the same meta gets no role label" retry 15 has_label "$FAKE" nomad:tenant=acme
+check "and nothing with the platform source" sh -c "! docker exec nco-cilium cilium-dbg endpoint list -o json | jq -r '.[] | select((.status[\"external-identifiers\"][\"cni-attachment-id\"] // \"\") | startswith(\"$FAKE\")) | .status.labels[\"security-relevant\"][]' | grep -q '^platform:'"
+cat > "$W/edge-policy.json" <<'JSON'
+{"apiVersion":"cilium.io/v2","kind":"CiliumClusterwideNetworkPolicy",
+ "metadata":{"name":"edge-to-api"},
+ "spec":{"endpointSelector":{"matchLabels":{"nomad:app":"api"}},
+         "ingress":[{"fromEndpoints":[{"matchLabels":{"platform:role":"edge"}}],
+                     "toPorts":[{"ports":[{"port":"8080","protocol":"TCP"}]}]}]}}
+JSON
+put_var nco/baseline/edge "$W/edge-policy.json" 1
+check "edge -> acme/api is open through the clusterwide rule" retry 30 reach "$EDGE" "$API_IP"
+check "and it stays open (10 of 10)" always_reach "$EDGE" "$API_IP"
+check "the app copying the edge meta -> acme/api is dropped" blocked "$FAKE" "$API_IP"
+curl -fsS -X DELETE "$NOMAD_ADDR/v1/var/nco/baseline/edge" >/dev/null
+check "rule removed: edge -> acme/api is dropped" retry 30 blocked "$EDGE" "$API_IP"
+
+section "12. the operator is quiet in steady state"
 sleep 5
 A1=$(metric 'labels_applied_total' | awk '{s+=$2} END {print s+0}')
 sleep 5

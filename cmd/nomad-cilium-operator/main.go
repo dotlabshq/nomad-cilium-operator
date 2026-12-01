@@ -113,7 +113,21 @@ func run() error {
 		"resync", cfg.ResyncInterval.String(),
 		"events", cfg.Events,
 		"orphan_delete", cfg.OrphanDelete,
+		"trusted_namespaces", cfg.TrustedNamespaces,
+		"profiles", len(cfg.Profiles),
 	)
+
+	for _, p := range cfg.Profiles {
+		log.Info("profile",
+			"name", p.Name,
+			"namespaces", p.Namespaces,
+			"meta_keys", p.Rules.MetaKeys,
+			"meta_prefix", p.Rules.MetaPrefix,
+			"required_keys", p.Rules.RequiredKeys,
+			"label_source", p.Rules.LabelSource,
+			"k8s_namespace_from", p.Rules.K8sNamespaceFrom,
+		)
+	}
 
 	if cfg.Policy.Enabled() {
 		log.Info("policy sync on",

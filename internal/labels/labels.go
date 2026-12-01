@@ -120,16 +120,18 @@ func Desired(c *config.Config, a Alloc) ([]string, error) {
 }
 
 // Managed returns, sorted, the labels in current that the operator owns: the
-// ones with its label source, and the two Kubernetes-shaped labels when it
-// writes them.
+// ones with any of its label sources, and the two Kubernetes-shaped labels
+// when it writes them. Pass the top-level configuration.
 func Managed(c *config.Config, current []string) []string {
+	sources := c.Sources()
+	k8s := c.WritesK8sLabels()
 	var out []string
 	for _, l := range current {
-		switch {
-		case strings.HasPrefix(l, c.LabelSource+":"):
-			out = append(out, l)
-		case c.K8sNamespaceFrom != "off" &&
-			(strings.HasPrefix(l, K8sNamespace+"=") || strings.HasPrefix(l, K8sCluster+"=")):
+		owned := k8s && (strings.HasPrefix(l, K8sNamespace+"=") || strings.HasPrefix(l, K8sCluster+"="))
+		for _, src := range sources {
+			owned = owned || strings.HasPrefix(l, src+":")
+		}
+		if owned {
 			out = append(out, l)
 		}
 	}

@@ -12,6 +12,9 @@ The labels this operator writes decide what a workload may reach. They are only 
      a key can come from.
    - If other people can submit jobs to other Nomad namespaces, set `NCO_TRUSTED_NAMESPACES` to the namespaces only the
      trusted submitter can write to. Jobs elsewhere then cannot claim an identity through their meta.
+   - If two groups of trusted jobs need different identities (applications and platform services), use profiles, and
+     give the privileged group its own label source. Policies that grant platform privileges then select that source,
+     which no application job can produce.
 2. **Whoever can reach the Cilium agent socket.** The socket has no authentication; it can relabel any endpoint.
    - Never mount `/var/run/cilium` into a workload.
    - Do not give workloads host volumes, host networking or privileged mode.
@@ -32,7 +35,8 @@ without extra capabilities (`NET_ADMIN`, `NET_RAW`), a container has no path to 
 - **Strict values.** A value must be a valid label value, so it cannot contain `=`, `:`, spaces or separators that could
   form a second label.
 - **Reserved sources are refused.** The label source cannot be `reserved`, `k8s` or `any`.
-- **Untrusted namespaces cannot set labels** (when `NCO_TRUSTED_NAMESPACES` is set); their endpoints get a marker label only.
+- **Untrusted namespaces cannot set labels** (with `NCO_TRUSTED_NAMESPACES` or profiles); their endpoints get a marker
+  label only. **Each profile's rules apply only to its own namespaces.**
 - **Terminal allocations are never labelled.**
 - **Nearly read-only towards Nomad.** The token needs no write permission, except for the node's own acknowledgement
   variable when policy sync is on.

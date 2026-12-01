@@ -51,6 +51,19 @@ type Config struct {
 	LogLevel    string
 
 	Policy Policy
+
+	// Profiles give groups of Nomad namespaces their own label rules. When
+	// set, only namespaces listed in a profile may set labels.
+	Profiles []*Profile
+}
+
+// Profile is a set of Nomad namespaces with their own label rules. Rules is
+// a copy of the top-level configuration with the profile's overrides
+// applied; only the label rule fields differ.
+type Profile struct {
+	Name       string
+	Namespaces []string
+	Rules      *Config
 }
 
 // Policy configures the optional policy sync: Nomad Variables in, policy
@@ -111,14 +124,14 @@ func FromEnv(get func(string) string, readFile func(string) ([]byte, error)) (*C
 		NomadNamespace:    str("NOMAD_NAMESPACE", "*"),
 		NomadCACert:       str("NOMAD_CACERT", ""),
 		NodeID:            str("NCO_NODE_ID", ""),
-		MetaKeys:          list(str("NCO_META_KEYS", "")),
-		MetaPrefix:        str("NCO_META_PREFIX", ""),
-		LabelSource:       str("NCO_LABEL_SOURCE", "nomad"),
-		BuiltinLabels:     boolean("NCO_BUILTIN_LABELS", true),
-		RequiredKeys:      list(str("NCO_REQUIRED_KEYS", "")),
+		LabelSource:       "nomad",
+		BuiltinLabels:     true,
+		MetaFromJob:       true,
+		MetaFromGroup:     true,
+		AllowedValues:     map[string][]string{},
+		K8sNamespaceFrom:  "nomad-namespace",
 		TrustedNamespaces: list(str("NCO_TRUSTED_NAMESPACES", "")),
 		UntrustedLabel:    str("NCO_UNTRUSTED_LABEL", "untrusted=true"),
-		K8sNamespaceFrom:  str("NCO_K8S_NAMESPACE_FROM", "nomad-namespace"),
 		ClusterName:       str("NCO_CLUSTER_NAME", "default"),
 		PollInterval:      dur("NCO_POLL_INTERVAL", "1s"),
 		ResyncInterval:    dur("NCO_RESYNC_INTERVAL", "5m"),
@@ -164,46 +177,123 @@ func FromEnv(get func(string) string, readFile func(string) ([]byte, error)) (*C
 		}
 	}
 
-	switch src := str("NCO_META_FROM", "job,group"); src {
-	case "job,group", "group,job":
-		c.MetaFromJob, c.MetaFromGroup = true, true
-	case "group":
-		c.MetaFromGroup = true
-	case "job":
-		c.MetaFromJob = true
-	default:
-		errs = append(errs, "NCO_META_FROM: use job, group or job,group")
-	}
-
 	if c.UntrustedLabel == "off" {
 		c.UntrustedLabel = ""
 	} else if k, v, ok := strings.Cut(c.UntrustedLabel, "="); !ok || !plain(k) || !plain(v) {
 		errs = append(errs, "NCO_UNTRUSTED_LABEL: use key=value with letters, digits, dots and dashes, or off")
 	}
 
-	if !validSource(c.LabelSource) {
-		errs = append(errs, "NCO_LABEL_SOURCE: use lowercase letters, digits and dashes; reserved, k8s and any are not allowed")
-	}
+	errs = append(errs, parseRules(get, "NCO_", c)...)
 
-	av, err := parseAllowed(str("NCO_ALLOWED_VALUES", ""))
-	if err != nil {
-		errs = append(errs, "NCO_ALLOWED_VALUES: "+err.Error())
-	}
-	c.AllowedValues = av
-
-	ns := c.K8sNamespaceFrom
-	switch {
-	case ns == "off", ns == "nomad-namespace":
-	case strings.HasPrefix(ns, "meta:") && len(ns) > len("meta:"):
-	case strings.HasPrefix(ns, "static:") && len(ns) > len("static:"):
-	default:
-		errs = append(errs, "NCO_K8S_NAMESPACE_FROM: use nomad-namespace, meta:<key>, static:<value> or off")
+	if names := list(str("NCO_PROFILES", "")); len(names) > 0 {
+		if len(c.TrustedNamespaces) > 0 {
+			errs = append(errs, "NCO_TRUSTED_NAMESPACES and NCO_PROFILES: use one of them")
+		}
+		owner := map[string]string{}
+		seen := map[string]bool{}
+		for _, name := range names {
+			if !profileName(name) || seen[name] {
+				errs = append(errs, fmt.Sprintf("NCO_PROFILES: %q is not a valid, unique profile name (a-z, 0-9, _)", name))
+				continue
+			}
+			seen[name] = true
+			prefix := "NCO_PROFILE_" + strings.ToUpper(name) + "_"
+			rules := *c
+			rules.Profiles = nil
+			rules.TrustedNamespaces = nil
+			pr := &Profile{Name: name, Namespaces: list(str(prefix+"NAMESPACES", "")), Rules: &rules}
+			if len(pr.Namespaces) == 0 {
+				errs = append(errs, prefix+"NAMESPACES: required")
+			}
+			for _, ns := range pr.Namespaces {
+				if other, dup := owner[ns]; dup {
+					errs = append(errs, fmt.Sprintf("%sNAMESPACES: the Nomad namespace %q is already in profile %q", prefix, ns, other))
+				}
+				owner[ns] = name
+			}
+			errs = append(errs, parseRules(get, prefix, &rules)...)
+			c.Profiles = append(c.Profiles, pr)
+		}
 	}
 
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
 	}
 	return c, nil
+}
+
+// parseRules reads the label rule settings with the given prefix into c.
+// A setting that is not set keeps the value c already has.
+func parseRules(get func(string) string, prefix string, c *Config) []string {
+	var errs []string
+	val := func(k string) (string, bool) {
+		v := strings.TrimSpace(get(prefix + k))
+		return v, v != ""
+	}
+	if v, ok := val("META_KEYS"); ok {
+		c.MetaKeys = list(v)
+	}
+	if v, ok := val("META_PREFIX"); ok {
+		c.MetaPrefix = v
+	}
+	if v, ok := val("META_FROM"); ok {
+		switch v {
+		case "job,group", "group,job":
+			c.MetaFromJob, c.MetaFromGroup = true, true
+		case "group":
+			c.MetaFromJob, c.MetaFromGroup = false, true
+		case "job":
+			c.MetaFromJob, c.MetaFromGroup = true, false
+		default:
+			errs = append(errs, prefix+"META_FROM: use job, group or job,group")
+		}
+	}
+	if v, ok := val("LABEL_SOURCE"); ok {
+		c.LabelSource = v
+		if !validSource(v) {
+			errs = append(errs, prefix+"LABEL_SOURCE: use lowercase letters, digits and dashes; reserved, k8s and any are not allowed")
+		}
+	}
+	if v, ok := val("BUILTIN_LABELS"); ok {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, prefix+"BUILTIN_LABELS: not a boolean")
+		}
+		c.BuiltinLabels = b
+	}
+	if v, ok := val("REQUIRED_KEYS"); ok {
+		c.RequiredKeys = list(v)
+	}
+	if v, ok := val("ALLOWED_VALUES"); ok {
+		av, err := parseAllowed(v)
+		if err != nil {
+			errs = append(errs, prefix+"ALLOWED_VALUES: "+err.Error())
+		}
+		c.AllowedValues = av
+	}
+	if v, ok := val("K8S_NAMESPACE_FROM"); ok {
+		c.K8sNamespaceFrom = v
+		switch {
+		case v == "off", v == "nomad-namespace":
+		case strings.HasPrefix(v, "meta:") && len(v) > len("meta:"):
+		case strings.HasPrefix(v, "static:") && len(v) > len("static:"):
+		default:
+			errs = append(errs, prefix+"K8S_NAMESPACE_FROM: use nomad-namespace, meta:<key>, static:<value> or off")
+		}
+	}
+	return errs
+}
+
+func profileName(s string) bool {
+	if s == "" || len(s) > 32 || !(s[0] >= 'a' && s[0] <= 'z') {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func list(s string) []string {
@@ -241,13 +331,61 @@ func parseAllowed(s string) (map[string][]string, error) {
 	return out, nil
 }
 
-// Trusted reports whether jobs in the Nomad namespace may set labels.
-func (c *Config) Trusted(namespace string) bool {
+// RulesFor returns the label rules for allocations in the Nomad namespace, or
+// nil when jobs in that namespace may not set labels.
+//
+//   - With profiles: the rules of the profile that lists the namespace.
+//   - Else with NCO_TRUSTED_NAMESPACES: the top-level rules if it is listed.
+//   - Else: the top-level rules for every namespace.
+func (c *Config) RulesFor(namespace string) *Config {
+	if len(c.Profiles) > 0 {
+		for _, p := range c.Profiles {
+			for _, n := range p.Namespaces {
+				if n == namespace {
+					return p.Rules
+				}
+			}
+		}
+		return nil
+	}
 	if len(c.TrustedNamespaces) == 0 {
-		return true
+		return c
 	}
 	for _, n := range c.TrustedNamespaces {
 		if n == namespace {
+			return c
+		}
+	}
+	return nil
+}
+
+// Trusted reports whether jobs in the Nomad namespace may set labels.
+func (c *Config) Trusted(namespace string) bool { return c.RulesFor(namespace) != nil }
+
+// Sources returns every label source the operator writes, so that labels it
+// wrote under any profile are recognised as its own.
+func (c *Config) Sources() []string {
+	out := []string{c.LabelSource}
+	for _, p := range c.Profiles {
+		dup := false
+		for _, s := range out {
+			dup = dup || s == p.Rules.LabelSource
+		}
+		if !dup {
+			out = append(out, p.Rules.LabelSource)
+		}
+	}
+	return out
+}
+
+// WritesK8sLabels reports whether any rule set writes the Kubernetes-shaped
+// namespace and cluster labels.
+func (c *Config) WritesK8sLabels() bool {
+	if len(c.Profiles) == 0 {
+		return c.K8sNamespaceFrom != "off"
+	}
+	for _, p := range c.Profiles {
+		if p.Rules.K8sNamespaceFrom != "off" {
 			return true
 		}
 	}
