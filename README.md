@@ -153,7 +153,7 @@ The full list, including orphan clean-up, intervals and metrics, is in [docs/con
 Static Linux binaries for amd64 and arm64 are on the [releases page](https://github.com/dotlabshq/nomad-cilium-operator/releases).
 
 ```sh
-version=v0.1.0
+version=v0.3.0
 arch=$(dpkg --print-architecture 2>/dev/null || uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 base=https://github.com/dotlabshq/nomad-cilium-operator/releases/download/$version
 curl -fsSLO "$base/nomad-cilium-operator-linux-$arch" -fsSLO "$base/SHA256SUMS"
