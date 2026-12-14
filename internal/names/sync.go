@@ -84,12 +84,14 @@ func (s *Syncer) Run(ctx context.Context) {
 	}
 }
 
-// gauges keeps the table metrics current, the age in particular.
+// gauges keeps the table metrics current, the age in particular, and
+// writes the state file within a second of any change, events included.
 func (s *Syncer) gauges(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
 		s.m.refreshTable(s.table)
+		s.save()
 		select {
 		case <-ctx.Done():
 			return
@@ -204,11 +206,18 @@ func (s *Syncer) Sync(ctx context.Context) {
 	s.mu.Unlock()
 	s.m.syncs.Inc()
 
-	if f := s.cfg.Names.StateFile; f != "" {
-		if err := s.table.Save(f); err != nil {
-			s.m.errors.Inc("kind", "state_file")
-			s.log.Warn("names: cannot write the state file", "file", f, "error", err)
-		}
+	s.save()
+}
+
+// save writes the state file if the table changed since the last save.
+func (s *Syncer) save() {
+	f := s.cfg.Names.StateFile
+	if f == "" {
+		return
+	}
+	if err := s.table.Save(f); err != nil {
+		s.m.errors.Inc("kind", "state_file")
+		s.log.Warn("names: cannot write the state file", "file", f, "error", err)
 	}
 }
 

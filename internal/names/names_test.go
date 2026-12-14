@@ -663,3 +663,30 @@ func TestNewInstance(t *testing.T) {
 		}
 	}
 }
+
+func TestStateFileFollowsEvents(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "names.json")
+	e := newEnv(t, map[string]string{"NCO_NAMES_STATE_FILE": file, "NCO_NAMES_SYNC_INTERVAL": "1h"})
+	e.scene()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go e.syncer.Run(ctx)
+
+	// A rescheduled instance arrives by event only (no full sync for an
+	// hour); a restart right after must still know it.
+	time.Sleep(100 * time.Millisecond)
+	e.nomad.put(aid(50), "apps", "acme-org", "10.250.5.50", meta("acme", "prod", "org"), nil)
+	e.nomad.events <- nomad.AllocEvent{AllocID: aid(50), Namespace: "apps", ClientStatus: "running", DesiredStatus: "run", ModifyIndex: e.nomad.index}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		restarted := NewTable(quiet)
+		restarted.Load(file)
+		if in, ok := restarted.Alloc(aid(50)); ok && in.Addr.String() == "10.250.5.50" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the state file does not have the allocation that came by event")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

@@ -73,7 +73,7 @@ It is filled from Nomad:
 - **Events** (topic `Allocation`, all nodes) in between. A stop is applied at once, without a Nomad call: the instance
   is no longer answered from the moment the scheduler decides to stop it, before the task gets its shutdown delay. Any
   other event reads the allocation again, because event payloads carry no job meta.
-- **A state file** (`NCO_NAMES_STATE_FILE`), written after a full sync that changed something, and loaded at start. A
+- **A state file** (`NCO_NAMES_STATE_FILE`), written within a second of any change (events included), and loaded at start. A
   restart while Nomad is unreachable then keeps answering. A file older than one hour is ignored.
 
 An allocation in a namespace no profile trusts is kept only as "untrusted", without reading its meta: it can neither ask

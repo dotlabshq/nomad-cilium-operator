@@ -35,7 +35,7 @@ down() {
   pkill -CONT -f "$W/bin/nomad-cilium-operator" 2>/dev/null
   pkill -f "$W/bin/nomad-cilium-operator" 2>/dev/null
   pkill -x nomad 2>/dev/null
-  iptables -D OUTPUT -o lo -p tcp --dport 4646 -m owner --uid-owner 0 -m comment --comment nco-conformance -j REJECT 2>/dev/null
+  iptables -D OUTPUT -o lo -p tcp --dport 4646 -m owner --uid-owner 0 -m comment --comment nco-conformance -j REJECT --reject-with tcp-reset 2>/dev/null
   ip link del nco-dns 2>/dev/null
   # Containers of the dev agent's allocations outlive it; remove them, and the
   # agent's saved endpoints, so that every run starts clean.
@@ -422,7 +422,7 @@ ip addr add 10.250.0.53/32 dev nco-dns 2>/dev/null
 UPSTREAM=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf)
 NAMES_ENV="NCO_NAMES_LISTEN=10.250.0.53:53 NCO_NAMES_KEY=app NCO_NAMES_BOUNDARY_KEYS=tenant
   NCO_NAMES_UPSTREAM=$UPSTREAM NCO_NAMES_SYNC_INTERVAL=3s NCO_NAMES_STATE_FILE=$W/names.json"
-NOMAD_BLOCK=(OUTPUT -o lo -p tcp --dport 4646 -m owner --uid-owner 0 -m comment --comment nco-conformance -j REJECT)
+NOMAD_BLOCK=(OUTPUT -o lo -p tcp --dport 4646 -m owner --uid-owner 0 -m comment --comment nco-conformance -j REJECT --reject-with tcp-reset)
 probe() { "$W/bin/nomad-cilium-operator" names-probe -target 10.250.0.53:53 -public example.com "$@"; }
 # dig from inside an allocation's network namespace: the asker is the endpoint.
 dns() { # dns <alloc> <dig args...>
@@ -430,7 +430,7 @@ dns() { # dns <alloc> <dig args...>
   nsenter -t "$pid" -n dig @10.250.0.53 +time=2 +tries=1 "$@"
 }
 status_of() { dns "$1" +noall +comments "${@:2}" | sed -n 's/.*status: \([A-Z]*\).*/\1/p'; }
-addrs_of() { dns "$1" +short "${@:2}" | sort | tr '\n' ' ' | sed 's/ $//'; }
+addrs_of() { dns "$1" +short "${@:2}" | grep -E '^[0-9.]+$' | sort | tr '\n' ' ' | sed 's/ $//'; }
 resolves() { [ "$(addrs_of "$1" "$2")" = "$3" ]; }        # resolves <alloc> <name> <sorted addresses>
 status_is() { [ "$(status_of "$1" "${@:3}")" = "$2" ]; }  # status_is <alloc> <STATUS> <dig args...>
 ttl_is() { [ "$(dns "$1" +noall +answer "$2" | awk '{print $2}' | sort -u)" = "$3" ]; }
@@ -463,9 +463,8 @@ check "after a reschedule api resolves to the new address ($OLD_IP -> $API_IP)" 
 
 # Nomad unreachable for the operator (root, on loopback); the dev agent runs on.
 iptables -I "${NOMAD_BLOCK[@]}"
-sleep 8
-check "Nomad unreachable: api still resolves from the table" resolves "$ACLIENT" api "$API_IP"
-check "and the table says it is stale" names_metric "table_stale 1"
+check "Nomad unreachable: the table says it is stale" retry 30 names_metric "table_stale 1"
+check "and api still resolves from the table" resolves "$ACLIENT" api "$API_IP"
 pkill -f "$W/bin/nomad-cilium-operator"; sleep 1
 start_operator
 check "operator restarted while Nomad is unreachable: api resolves from the state file" retry 15 resolves "$ACLIENT" api "$API_IP"
