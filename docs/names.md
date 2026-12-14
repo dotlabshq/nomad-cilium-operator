@@ -116,9 +116,10 @@ For the jobs that use it, the listener is the only resolver, public names includ
   (table not filled, upstream failing), and 2 when it did not answer. Use it for an external check or by hand.
 - **Metrics** for an alert: `names_listener_up`, `names_probe_last_success_timestamp_seconds`.
 
-The listener binds before the operator waits for anything else, and it does not need Nomad to start: it answers from the
-state file until Nomad is back. The `READY=1` notification is sent once it is bound. If the address cannot be bound
-(the interface is not up yet) it retries every 2 seconds.
+The listener starts before the operator waits for anything else, and it does not need Nomad: it answers from the state
+file until Nomad is back. If the address cannot be bound (the interface is not up yet, or another resolver still holds
+it), it retries every 2 seconds and reports `names_listener_up 0`, and keeps systemd's watchdog fed meanwhile, since a
+restart would not free the address. Labelling never waits for the names listener.
 
 ## Failure behaviour
 

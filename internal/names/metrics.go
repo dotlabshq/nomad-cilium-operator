@@ -88,3 +88,9 @@ func rcodeName(rc int) string {
 	}
 	return "other"
 }
+
+// BindFailed records a failed attempt to bind the listen address.
+func (m *Metrics) BindFailed() {
+	m.errors.Inc("kind", "listener")
+	m.listenerUp.Set(0)
+}

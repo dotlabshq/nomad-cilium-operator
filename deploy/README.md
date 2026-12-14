@@ -50,8 +50,10 @@ systemctl daemon-reload && systemctl restart nomad-cilium-operator
 nomad-cilium-operator names-probe -target 10.250.0.53:53 -public example.com   # exit 0: answers well
 ```
 
-The listen address must exist on the node before the operator can answer (a `/32` on a dummy interface works); until then
-it retries, and systemd gives it `TimeoutStartSec` to come up. Restarting the operator interrupts DNS for the jobs that
+The listen address must exist on the node, and no other resolver may hold it, before the operator can answer (a `/32` on a
+dummy interface works). Until then it retries every 2 seconds, logs it once a minute and reports
+`nomad_cilium_operator_names_listener_up 0`; labelling is not affected. So the switch from another resolver on the same
+address is: move that resolver to its new address, and the operator binds within 2 seconds. Restarting the operator interrupts DNS for the jobs that
 use the listener for about a second: upgrade one node at a time.
 
 The token's `read-job` on `namespace "*"` already covers the allocations of every node that names need.

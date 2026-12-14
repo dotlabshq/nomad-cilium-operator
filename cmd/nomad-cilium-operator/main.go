@@ -87,11 +87,9 @@ func run() error {
 
 	// The names listener starts before anything waits for Nomad: it is the
 	// only resolver of the node's application jobs, and answers from its
-	// state file while Nomad cannot be reached.
+	// state file while Nomad cannot be reached. It never holds up labelling.
 	if cfg.Names.Enabled() {
-		if !startNames(ctx, cfg, agent, sched, reg, log) {
-			return nil // stopped while waiting for the address
-		}
+		startNames(ctx, cfg, agent, sched, reg, log)
 	} else if wd := names.WatchdogInterval(); wd > 0 {
 		go func() {
 			for {
@@ -173,10 +171,10 @@ func run() error {
 	return nil
 }
 
-// startNames starts the scoped names resolver. It retries binding the
-// listen address until it succeeds (the address may not be up yet) and
-// returns false if ctx ends first.
-func startNames(ctx context.Context, cfg *config.Config, agent *cilium.Client, sched *nomad.Client, reg *metrics.Registry, log *slog.Logger) bool {
+// startNames starts the scoped names resolver in the background. Binding
+// the listen address is retried until it succeeds (the address may not be up
+// yet, or another resolver may still hold it); labelling goes on meanwhile.
+func startNames(ctx context.Context, cfg *config.Config, agent *cilium.Client, sched *nomad.Client, reg *metrics.Registry, log *slog.Logger) {
 	n := cfg.Names
 	nm := names.NewMetrics(reg)
 	table := names.NewTable(log)
@@ -192,51 +190,66 @@ func startNames(ctx context.Context, cfg *config.Config, agent *cilium.Client, s
 	syncer := names.NewSyncer(cfg, sched, table, nm, log)
 	askers := names.NewAskers(agent, nm, log)
 	res := names.NewResolver(n, table, askers, syncer, nm, log)
-
-	var srv *names.Server
-	for {
-		var err error
-		if srv, err = names.Listen(n.Listen, res, nm, log); err == nil {
-			break
-		}
-		log.Error("names: cannot listen; retrying", "listen", n.Listen.String(), "error", err)
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(2 * time.Second):
-		}
-	}
-	upstreams := make([]string, len(n.Upstreams))
-	for i, u := range n.Upstreams {
-		upstreams[i] = u.String()
-	}
-	log.Info("names on",
-		"listen", n.Listen.String(),
-		"key", n.Key,
-		"boundary_keys", n.BoundaryKeys,
-		"upstreams", upstreams,
-		"ttl", n.TTL.String(),
-		"state_file", n.StateFile,
-	)
-	go srv.Serve(ctx)
 	go syncer.Run(ctx)
 	go askers.Run(ctx, cfg.PollInterval)
 
 	interval := names.WatchdogInterval()
+	notify := interval > 0
 	if interval == 0 {
 		interval = 5 * time.Second // the self-probe still feeds the metrics
 	}
-	go (&names.Watchdog{
-		Target:    names.ProbeTarget(n.Listen),
-		ProbeName: n.ProbeName,
-		// A public question may wait for every upstream before SERVFAIL.
-		Timeout:  n.UpstreamTimeout*time.Duration(len(n.Upstreams)) + time.Second,
-		Interval: interval,
-		M:        nm,
-		Log:      log,
-		Notify:   names.Notify,
-	}).Run(ctx)
-	return true
+	go func() {
+		var srv *names.Server
+		var lastLog time.Time
+		for {
+			var err error
+			if srv, err = names.Listen(n.Listen, res, nm, log); err == nil {
+				break
+			}
+			nm.BindFailed()
+			if time.Since(lastLog) > time.Minute {
+				log.Error("names: cannot listen; retrying every 2 s", "listen", n.Listen.String(), "error", err)
+				lastLog = time.Now()
+			}
+			// A restart would not free the address: keep systemd's watchdog
+			// fed while waiting. names_listener_up stays 0 for the alert.
+			if notify {
+				names.Notify("WATCHDOG=1")
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		upstreams := make([]string, len(n.Upstreams))
+		for i, u := range n.Upstreams {
+			upstreams[i] = u.String()
+		}
+		log.Info("names on",
+			"listen", n.Listen.String(),
+			"key", n.Key,
+			"boundary_keys", n.BoundaryKeys,
+			"upstreams", upstreams,
+			"ttl", n.TTL.String(),
+			"state_file", n.StateFile,
+		)
+		go srv.Serve(ctx)
+		notifyFn := names.Notify
+		if !notify {
+			notifyFn = func(string) error { return nil }
+		}
+		(&names.Watchdog{
+			Target:    names.ProbeTarget(n.Listen),
+			ProbeName: n.ProbeName,
+			// A public question may wait for every upstream before SERVFAIL.
+			Timeout:  n.UpstreamTimeout*time.Duration(len(n.Upstreams)) + time.Second,
+			Interval: interval,
+			M:        nm,
+			Log:      log,
+			Notify:   notifyFn,
+		}).Run(ctx)
+	}()
 }
 
 // namesProbe is the names-probe command: it asks a names listener for its
