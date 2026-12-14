@@ -141,6 +141,8 @@ The full list, including orphan clean-up, intervals and metrics, is in [docs/con
 - [docs/design.md](docs/design.md): how it works, the `reserved:init` window, failure behaviour.
 - [docs/configuration.md](docs/configuration.md): every setting.
 - [docs/policy-sync.md](docs/policy-sync.md): optional: distribute policy files to every node from Nomad Variables.
+- [docs/names.md](docs/names.md): optional: a DNS resolver on each node that answers service names only inside the
+  asker's own boundary (org, scope), and forwards everything else.
 - [docs/security.md](docs/security.md): the trust model, and what you must protect for labels to mean anything.
 - [docs/compatibility.md](docs/compatibility.md): the Cilium behaviour this relies on, and what to check on an upgrade.
 - [docs/testing.md](docs/testing.md): unit tests and the conformance test.

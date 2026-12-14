@@ -38,6 +38,24 @@ writable paths (`ReadWritePaths=/etc/cilium/policies` in a drop-in), because the
 
 `agent:read` is used once at start to learn the local node id; leave it out and set `NCO_NODE_ID` instead if you prefer.
 
+## Scoped names
+
+With `NCO_NAMES_LISTEN` set (see `docs/names.md`), also install the drop-in, which grants `CAP_NET_BIND_SERVICE`, turns on
+systemd's watchdog and creates the state directory:
+
+```sh
+install -d /etc/systemd/system/nomad-cilium-operator.service.d
+install -m 0644 names.conf /etc/systemd/system/nomad-cilium-operator.service.d/names.conf
+systemctl daemon-reload && systemctl restart nomad-cilium-operator
+nomad-cilium-operator names-probe -target 10.250.0.53:53 -public example.com   # exit 0: answers well
+```
+
+The listen address must exist on the node before the operator can answer (a `/32` on a dummy interface works); until then
+it retries, and systemd gives it `TimeoutStartSec` to come up. Restarting the operator interrupts DNS for the jobs that
+use the listener for about a second: upgrade one node at a time.
+
+The token's `read-job` on `namespace "*"` already covers the allocations of every node that names need.
+
 ## Upgrading
 
 Restarting the operator is safe: endpoints that are already labelled keep their labels and their policy, and allocations

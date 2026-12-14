@@ -47,17 +47,7 @@ type Alloc struct {
 // An endpoint that is not labelled keeps reserved:init, which default-deny
 // policy treats as "no access".
 func Desired(c *config.Config, a Alloc) ([]string, error) {
-	meta := map[string]string{}
-	if c.MetaFromJob {
-		for k, v := range a.JobMeta {
-			meta[k] = v
-		}
-	}
-	if c.MetaFromGroup {
-		for k, v := range a.GroupMeta { // group wins
-			meta[k] = v
-		}
-	}
+	meta := Meta(c, a)
 
 	for _, k := range c.RequiredKeys {
 		if meta[k] == "" {
@@ -118,6 +108,26 @@ func Desired(c *config.Config, a Alloc) ([]string, error) {
 	sort.Strings(out)
 	return out, nil
 }
+
+// Meta returns the allocation's meta as the rules read it: job meta, group
+// meta, or both with the group winning.
+func Meta(c *config.Config, a Alloc) map[string]string {
+	meta := map[string]string{}
+	if c.MetaFromJob {
+		for k, v := range a.JobMeta {
+			meta[k] = v
+		}
+	}
+	if c.MetaFromGroup {
+		for k, v := range a.GroupMeta { // group wins
+			meta[k] = v
+		}
+	}
+	return meta
+}
+
+// ValidValue reports whether v is a valid label value.
+func ValidValue(v string) bool { return valueRE.MatchString(v) }
 
 // Managed returns, sorted, the labels in current that the operator owns: the
 // ones with any of its label sources, and the two Kubernetes-shaped labels

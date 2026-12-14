@@ -32,8 +32,11 @@ down() {
   curl -fsS -X DELETE "$NOMAD_ADDR/v1/var/nco/baseline/edge" >/dev/null 2>&1
   curl -fsS -X DELETE "$NOMAD_ADDR/v1/var/nco/tenants/acme/client-accepts-api" >/dev/null 2>&1
   sleep 2
+  pkill -CONT -f "$W/bin/nomad-cilium-operator" 2>/dev/null
   pkill -f "$W/bin/nomad-cilium-operator" 2>/dev/null
   pkill -x nomad 2>/dev/null
+  iptables -D OUTPUT -o lo -p tcp --dport 4646 -m owner --uid-owner 0 -m comment --comment nco-conformance -j REJECT 2>/dev/null
+  ip link del nco-dns 2>/dev/null
   # Containers of the dev agent's allocations outlive it; remove them, and the
   # agent's saved endpoints, so that every run starts clean.
   docker ps -aq --filter name='^app-' --filter name='^nomad_init_' | xargs -r docker rm -f >/dev/null 2>&1
@@ -154,7 +157,7 @@ start_operator() {
   NCO_K8S_NAMESPACE_FROM=meta:tenant NCO_CLUSTER_NAME=${NCO_CLUSTER_NAME_OVERRIDE:-conformance} \
   NCO_POLICY_DIR="$POLICIES" NCO_POLICY_NAMESPACED_PATH=nco/tenants NCO_POLICY_CLUSTERWIDE_PATH=nco/baseline \
   NCO_POLICY_ACK_PATH=nco/ack NCO_POLICY_NAMESPACED_DENY_FIELDS=fromEntities,toEntities,toCIDR,toCIDRSet \
-    nohup "$W/bin/nomad-cilium-operator" >>"$W/operator.log" 2>&1 &
+    env ${NAMES_ENV:-} nohup "$W/bin/nomad-cilium-operator" >>"$W/operator.log" 2>&1 &
 }
 
 start_agent() {
@@ -184,6 +187,9 @@ mkdir -p "$W/bin" "$W/etc" "$POLICIES" /opt/cni/bin /opt/cni/config /var/run/cil
 if ! command -v docker >/dev/null || ! command -v jq >/dev/null || ! command -v unzip >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq && apt-get install -y -qq docker.io jq unzip curl iproute2 >/dev/null
+fi
+if ! command -v dig >/dev/null || ! command -v iptables >/dev/null; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dnsutils iptables >/dev/null
 fi
 systemctl start docker 2>/dev/null || service docker start 2>/dev/null
 retry 30 docker info || { echo "docker does not start"; exit 1; }
@@ -407,6 +413,72 @@ sleep 5
 A2=$(metric 'labels_applied_total' | awk '{s+=$2} END {print s+0}')
 check "no label writes in 5 s of steady state ($A1 -> $A2)" [ "$A1" = "$A2" ]
 check "the event stream is connected" sh -c "curl -fsS http://127.0.0.1:9477/metrics | grep -qx 'nomad_cilium_operator_event_stream_connected 1'"
+
+section "14. scoped names (RFC-0023): a resolver on the node, answered per boundary"
+# The names listener gets an address of its own on the node, as in production
+# (10.250.0.53); the machine's own resolver is the upstream.
+ip link add nco-dns type dummy 2>/dev/null; ip link set nco-dns up
+ip addr add 10.250.0.53/32 dev nco-dns 2>/dev/null
+UPSTREAM=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf)
+NAMES_ENV="NCO_NAMES_LISTEN=10.250.0.53:53 NCO_NAMES_KEY=app NCO_NAMES_BOUNDARY_KEYS=tenant
+  NCO_NAMES_UPSTREAM=$UPSTREAM NCO_NAMES_SYNC_INTERVAL=3s NCO_NAMES_STATE_FILE=$W/names.json"
+NOMAD_BLOCK=(OUTPUT -o lo -p tcp --dport 4646 -m owner --uid-owner 0 -m comment --comment nco-conformance -j REJECT)
+probe() { "$W/bin/nomad-cilium-operator" names-probe -target 10.250.0.53:53 -public example.com "$@"; }
+# dig from inside an allocation's network namespace: the asker is the endpoint.
+dns() { # dns <alloc> <dig args...>
+  local pid; pid=$(docker inspect -f '{{.State.Pid}}' "app-$1") || return 1; shift
+  nsenter -t "$pid" -n dig @10.250.0.53 +time=2 +tries=1 "$@"
+}
+status_of() { dns "$1" +noall +comments "${@:2}" | sed -n 's/.*status: \([A-Z]*\).*/\1/p'; }
+addrs_of() { dns "$1" +short "${@:2}" | sort | tr '\n' ' ' | sed 's/ $//'; }
+resolves() { [ "$(addrs_of "$1" "$2")" = "$3" ]; }        # resolves <alloc> <name> <sorted addresses>
+status_is() { [ "$(status_of "$1" "${@:3}")" = "$2" ]; }  # status_is <alloc> <STATUS> <dig args...>
+ttl_is() { [ "$(dns "$1" +noall +answer "$2" | awk '{print $2}' | sort -u)" = "$3" ]; }
+names_metric() { curl -fsS http://127.0.0.1:9477/metrics | grep -qx "nomad_cilium_operator_names_$1"; }
+
+pkill -f "$W/bin/nomad-cilium-operator"; sleep 1
+start_operator
+retry 20 probe
+LATE_IP=$(ip_of "$LATE"); GCLIENT_IP=$(ip_of "$GCLIENT")
+CLIENTS=$(printf '%s\n' "$ACLIENT_IP" "$LATE_IP" | sort | tr '\n' ' ' | sed 's/ $//')
+echo "  upstream $UPSTREAM; acme-api $API_IP; acme clients $CLIENTS; globex client $GCLIENT_IP"
+check "the node's probe answers (names-probe exits 0)" probe
+check "acme/client resolves api to acme-api" retry 10 resolves "$ACLIENT" api "$API_IP"
+check "with TTL 5" ttl_is "$ACLIENT" api 5
+check "globex/client gets NXDOMAIN for api (another boundary)" status_is "$GCLIENT" NXDOMAIN api
+check "globex/client resolves its own client name" resolves "$GCLIENT" client "$GCLIENT_IP"
+check "two jobs with one name in one boundary: both answered" resolves "$API" client "$CLIENTS"
+check "an unknown name is NXDOMAIN" status_is "$ACLIENT" NXDOMAIN billing
+check "AAAA for a known name is empty (NOERROR)" status_is "$ACLIENT" NOERROR AAAA api
+check "the platform job (no tenant) is REFUSED for api" status_is "$EDGE" REFUSED api
+check "the unlabelled job (init) gets no address for api" resolves "$NOLABEL" api ""
+check "a public name is forwarded (acme/client)" status_is "$ACLIENT" NOERROR example.com
+check "a public name is forwarded for the platform job" status_is "$EDGE" NOERROR example.com
+
+OLD_IP=$API_IP
+nomad alloc stop -detach "$API" >/dev/null
+retry 60 sh -c "a=\$(nomad job allocs -json acme-api | jq -r '[.[] | select(.ClientStatus==\"running\")][0].ID'); [ -n \"\$a\" ] && [ \"\$a\" != null ] && [ \"\$a\" != \"$API\" ]"
+API=$(alloc_of acme-api); API_IP=$(ip_of "$API")
+check "after a reschedule api resolves to the new address ($OLD_IP -> $API_IP)" retry 15 resolves "$ACLIENT" api "$API_IP"
+
+# Nomad unreachable for the operator (root, on loopback); the dev agent runs on.
+iptables -I "${NOMAD_BLOCK[@]}"
+sleep 8
+check "Nomad unreachable: api still resolves from the table" resolves "$ACLIENT" api "$API_IP"
+check "and the table says it is stale" names_metric "table_stale 1"
+pkill -f "$W/bin/nomad-cilium-operator"; sleep 1
+start_operator
+check "operator restarted while Nomad is unreachable: api resolves from the state file" retry 15 resolves "$ACLIENT" api "$API_IP"
+iptables -D "${NOMAD_BLOCK[@]}"
+check "Nomad back: the table is fresh again" retry 30 names_metric "table_stale 0"
+
+pkill -STOP -f "$W/bin/nomad-cilium-operator"
+check "a hung listener: names-probe exits 2 (what the watchdog acts on)" sh -c "'$W/bin/nomad-cilium-operator' names-probe -target 10.250.0.53:53 -timeout 1s; [ \$? = 2 ]"
+check "and the app gets no answer meanwhile, not a stale one" resolves "$ACLIENT" api ""
+pkill -CONT -f "$W/bin/nomad-cilium-operator"
+check "it answers again when it runs" retry 10 resolves "$ACLIENT" api "$API_IP"
+check "the self-probe reports the listener up" retry 15 names_metric "listener_up 1"
+echo "  $(curl -fsS http://127.0.0.1:9477/metrics | grep '^nomad_cilium_operator_names_questions_total' | tr '\n' ' ')"
 
 section "result"
 echo "  $PASS passed, $FAIL failed"

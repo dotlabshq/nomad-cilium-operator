@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -28,6 +29,8 @@ type Endpoint struct {
 	// Labels are the security-relevant labels in "source:key=value" form.
 	Labels []string
 	State  string
+	// Addresses are the endpoint's IP addresses.
+	Addresses []netip.Addr
 }
 
 // AllocID returns the Nomad allocation id the endpoint belongs to, or "" when
@@ -69,7 +72,13 @@ type endpointModel struct {
 		Labels struct {
 			SecurityRelevant []string `json:"security-relevant"`
 		} `json:"labels"`
-		State string `json:"state"`
+		State      string `json:"state"`
+		Networking *struct {
+			Addressing []struct {
+				IPv4 string `json:"ipv4"`
+				IPv6 string `json:"ipv6"`
+			} `json:"addressing"`
+		} `json:"networking"`
 	} `json:"status"`
 }
 
@@ -85,12 +94,22 @@ func (c *Client) Endpoints(ctx context.Context) ([]Endpoint, error) {
 		if att == "" {
 			att = m.Status.ExternalIdentifiers.ContainerID
 		}
-		out = append(out, Endpoint{
+		ep := Endpoint{
 			ID:           m.ID,
 			AttachmentID: att,
 			Labels:       m.Status.Labels.SecurityRelevant,
 			State:        m.Status.State,
-		})
+		}
+		if n := m.Status.Networking; n != nil {
+			for _, a := range n.Addressing {
+				for _, s := range []string{a.IPv4, a.IPv6} {
+					if ip, err := netip.ParseAddr(s); err == nil {
+						ep.Addresses = append(ep.Addresses, ip.Unmap())
+					}
+				}
+			}
+		}
+		out = append(out, ep)
 	}
 	return out, nil
 }

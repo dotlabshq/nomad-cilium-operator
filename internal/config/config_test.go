@@ -142,3 +142,46 @@ func TestProfileErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestNames(t *testing.T) {
+	c, err := load(nil)
+	if err != nil || c.Names.Enabled() {
+		t.Fatalf("names are on by default: %+v, %v", c.Names, err)
+	}
+
+	c, err = load(map[string]string{
+		"NCO_NAMES_LISTEN":        "10.250.0.53:53",
+		"NCO_NAMES_KEY":           "flect.svc",
+		"NCO_NAMES_BOUNDARY_KEYS": "flect.org, flect.scope",
+		"NCO_NAMES_UPSTREAM":      "10.250.0.54, 10.250.0.55:5353",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := c.Names
+	if !n.Enabled() || n.Listen.String() != "10.250.0.53:53" || n.Key != "flect.svc" ||
+		strings.Join(n.BoundaryKeys, ",") != "flect.org,flect.scope" || len(n.Upstreams) != 2 ||
+		n.Upstreams[0].String() != "10.250.0.54:53" || n.Upstreams[1].String() != "10.250.0.55:5353" ||
+		n.TTL != 5*time.Second || n.SyncInterval != 30*time.Second || n.ProbeName != "_nco-probe" {
+		t.Errorf("names = %+v", n)
+	}
+
+	for name, env := range map[string]map[string]string{
+		"no key":          {"NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.0.0.1"},
+		"no boundary":     {"NCO_NAMES_KEY": "svc", "NCO_NAMES_UPSTREAM": "10.0.0.1"},
+		"no upstream":     {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org"},
+		"upstream = self": {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.250.0.53"},
+		"key in boundary": {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org,svc", "NCO_NAMES_UPSTREAM": "10.0.0.1"},
+		"fractional ttl":  {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.0.0.1", "NCO_NAMES_TTL": "1500ms"},
+		"probe name":      {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.0.0.1", "NCO_NAMES_PROBE_NAME": "probe"},
+		"relative state":  {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.0.0.1", "NCO_NAMES_STATE_FILE": "names.json"},
+	} {
+		env["NCO_NAMES_LISTEN"] = "10.250.0.53:53"
+		if _, err := load(env); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := load(map[string]string{"NCO_NAMES_LISTEN": "dns.local:53"}); err == nil || !strings.Contains(err.Error(), "NCO_NAMES_LISTEN") {
+		t.Errorf("a host name as listen address: %v", err)
+	}
+}

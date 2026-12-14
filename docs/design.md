@@ -118,6 +118,14 @@ A terminal allocation's endpoint is never labelled.
 Optionally, the operator also keeps the agent's static policy directory equal to a set of Nomad Variables, and reports
 per node what it applied. See [policy-sync.md](policy-sync.md).
 
+## Scoped names
+
+Optionally, the operator also answers DNS for the node's workloads: a single-label name is answered with the healthy
+instances of that service in the asker's own boundary (for example org and scope), found from the asker's address, its
+Cilium endpoint and its Nomad allocation. Everything else is forwarded to an upstream resolver. The table follows the
+allocations of every node (a full list every 30 s, events in between, a state file across restarts), and a self-probe
+feeds systemd's watchdog, because the listener may be the only resolver its jobs have. See [names.md](names.md).
+
 ## What it does not do
 
 - **Node clean-up in the kvstore.** When a node is removed for good, delete its Cilium node entry from the kvstore as part
@@ -146,6 +154,8 @@ Served on `NCO_METRICS_ADDR` (default `127.0.0.1:9477`) at `/metrics`, all prefi
 With policy sync on, also: `policy_documents{state}` (`applied`, `rejected`), `policy_synced`,
 `policy_last_sync_timestamp_seconds`, `policy_file_changes_total` and `policy_errors_total{kind}` (`nomad`, `disk`,
 `rejected`, `ack`).
+
+With scoped names on, also the `names_*` metrics listed in [names.md](names.md#metrics).
 
 Worth alerting on: `endpoints{state="invalid"} > 0`, `endpoints{state="pending"} > 0` for more than a few seconds,
 `agent_reachable == 0`, a stale `last_pass_timestamp_seconds`, `orphan_endpoints > 0`, and `policy_documents{state="rejected"} > 0`.

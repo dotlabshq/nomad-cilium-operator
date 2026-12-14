@@ -43,6 +43,30 @@ without extra capabilities (`NET_ADMIN`, `NET_RAW`), a container has no path to 
 - **Policy documents are validated before they reach the agent**, and a refused document never replaces a good one.
 - **The token is not logged**, and can be read from a root-only file.
 
+## Scoped names
+
+With `NCO_NAMES_LISTEN` set, the operator also answers names (see [names.md](names.md)). What that relies on:
+
+- **The asker is identified by its source address.** The address is looked up among the node's own Cilium endpoints,
+  and the boundary comes from that endpoint's Nomad allocation, read with the same trusted-namespace and profile rules as
+  the labels. This holds because Cilium drops packets an endpoint sends from an address that is not its own, and because
+  the listener is on the node: the packet never crosses a network where it could be forged. Do not put the listener
+  behind NAT or a proxy, and do not make it reachable from other nodes.
+- **Whoever decides the boundary meta decides what a job can resolve**, exactly as for labels. The same protections
+  apply: Nomad ACLs, a closed key list, trusted namespaces or profiles.
+- **A name carries no boundary.** An asker cannot name another org or scope; it only ever sees its own.
+- **Resolution is not reachability.** Every service of a boundary can learn the addresses of every other service of
+  that boundary. Whether it can connect is decided by policy. Write policy as if addresses were public.
+- **Refused askers.** Endpoints in `reserved:init`, untrusted namespaces, endpoints missing a boundary key, the host and
+  unknown addresses get `REFUSED` for every single-label name. Only the node itself gets the probe name, and its answer
+  (`127.0.0.1`) reveals nothing.
+- **Forwarding is unchanged.** Other questions go to the upstream as they came, from a fresh socket each time. The
+  listener does not cache.
+- **Exhaustion.** Questions in flight and TCP connections are capped, so a workload that floods the listener loses its
+  own answers (and those of its node's neighbours) but cannot exhaust the node's memory. Rate limits per endpoint, if
+  you need them, belong in policy or in the upstream.
+- **Capabilities.** Port 53 needs `CAP_NET_BIND_SERVICE`; the drop-in grants that one capability and nothing else.
+
 ## Write policies against the label source
 
 Select `"nomad:tenant": acme`, not `tenant: acme`. A selector without a source matches the key from **any** source. With
@@ -53,7 +77,9 @@ the source in the selector, only labels this operator wrote can satisfy the poli
 - It runs as root on the node because the agent socket requires it. Run it as a host service (systemd), not as a
   scheduled job: its job is to give identities to scheduled workloads, and it should not depend on the scheduler or expose
   the socket to it.
-- The metrics listener binds to loopback by default. Keep it away from addresses workloads can reach.
+- The metrics listener binds to loopback by default.
+- With scoped names, the names listener binds only `NCO_NAMES_LISTEN`. Do not set it to `0.0.0.0`: it would answer on the
+  node's public addresses too. Keep it away from addresses workloads can reach.
 
 ## Reporting a vulnerability
 

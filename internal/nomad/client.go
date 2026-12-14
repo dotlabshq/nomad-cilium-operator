@@ -1,5 +1,5 @@
 // Package nomad is a small client for the parts of Nomad's HTTP API the
-// operator needs: one allocation, the local node id and the event stream.
+// operator needs: allocations, the local node id and the event stream.
 package nomad
 
 import (
@@ -28,6 +28,43 @@ type Alloc struct {
 	labels.Alloc
 	NodeID   string
 	Terminal bool
+
+	// For the names resolver.
+	ClientStatus  string
+	DesiredStatus string
+	DeploymentID  string
+	// Healthy is the deployment's verdict on the allocation: nil while it
+	// has none (or the allocation is not part of a deployment).
+	Healthy *bool
+	// Address is the allocation's IPv4 address on its CNI network, "" when
+	// it has none (host networking, or not set up yet).
+	Address     string
+	ModifyIndex uint64
+}
+
+// AllocStub is one entry of the allocation list.
+type AllocStub struct {
+	ID            string
+	Namespace     string
+	NodeID        string
+	ClientStatus  string
+	DesiredStatus string
+	ModifyIndex   uint64
+}
+
+// Terminal reports whether the allocation has stopped or is being stopped.
+func (s AllocStub) Terminal() bool { return terminal(s.ClientStatus, s.DesiredStatus) }
+
+func terminal(client, desired string) bool {
+	switch client {
+	case "complete", "failed", "lost":
+		return true
+	}
+	switch desired {
+	case "stop", "evict":
+		return true
+	}
+	return false
 }
 
 // Client talks to one Nomad agent.
@@ -63,14 +100,22 @@ func New(addr, token, namespace, caCert string) (*Client, error) {
 }
 
 type allocModel struct {
-	ID            string
-	Namespace     string
-	NodeID        string
-	JobID         string
-	TaskGroup     string
-	ClientStatus  string
-	DesiredStatus string
-	Job           *struct {
+	ID               string
+	Namespace        string
+	NodeID           string
+	JobID            string
+	TaskGroup        string
+	ClientStatus     string
+	DesiredStatus    string
+	DeploymentID     string
+	ModifyIndex      uint64
+	DeploymentStatus *struct {
+		Healthy *bool
+	}
+	NetworkStatus *struct {
+		Address string
+	}
+	Job *struct {
 		Meta       map[string]string
 		TaskGroups []struct {
 			Name string
@@ -87,15 +132,18 @@ func (m allocModel) alloc() Alloc {
 			JobID:     m.JobID,
 			TaskGroup: m.TaskGroup,
 		},
-		NodeID: m.NodeID,
+		NodeID:        m.NodeID,
+		Terminal:      terminal(m.ClientStatus, m.DesiredStatus),
+		ClientStatus:  m.ClientStatus,
+		DesiredStatus: m.DesiredStatus,
+		DeploymentID:  m.DeploymentID,
+		ModifyIndex:   m.ModifyIndex,
 	}
-	switch m.ClientStatus {
-	case "complete", "failed", "lost":
-		a.Terminal = true
+	if m.DeploymentStatus != nil {
+		a.Healthy = m.DeploymentStatus.Healthy
 	}
-	switch m.DesiredStatus {
-	case "stop", "evict":
-		a.Terminal = true
+	if m.NetworkStatus != nil {
+		a.Address = m.NetworkStatus.Address
 	}
 	if m.Job != nil {
 		a.JobMeta = m.Job.Meta
@@ -118,6 +166,15 @@ func (c *Client) Allocation(ctx context.Context, id string) (Alloc, error) {
 	return m.alloc(), nil
 }
 
+// Allocations lists the allocations of every node, without task states, and
+// returns the index of the list.
+func (c *Client) Allocations(ctx context.Context) ([]AllocStub, uint64, error) {
+	var out []AllocStub
+	q := url.Values{"namespace": {c.namespace}, "task_states": {"false"}}
+	index, err := c.getIndex(ctx, "/v1/allocations?"+q.Encode(), &out)
+	return out, index, err
+}
+
 // NodeID returns the id of the Nomad client node this agent runs on.
 func (c *Client) NodeID(ctx context.Context) (string, error) {
 	var self struct {
@@ -134,33 +191,47 @@ func (c *Client) NodeID(ctx context.Context) (string, error) {
 }
 
 func (c *Client) get(ctx context.Context, path string, out any) error {
+	_, err := c.getIndex(ctx, path, out)
+	return err
+}
+
+func (c *Client) getIndex(ctx context.Context, path string, out any) (uint64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.addr+path, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if c.token != "" {
 		req.Header.Set("X-Nomad-Token", c.token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("nomad: %w", err)
+		return 0, fmt.Errorf("nomad: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return ErrNotFound
+		return 0, ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-		return fmt.Errorf("nomad: GET %s: status %d", path, resp.StatusCode)
+		return 0, fmt.Errorf("nomad: GET %s: status %d", path, resp.StatusCode)
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(out)
+	index, _ := strconv.ParseUint(resp.Header.Get("X-Nomad-Index"), 10, 64)
+	return index, json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(out)
 }
 
 // AllocEvent says that an allocation changed.
 type AllocEvent struct {
-	AllocID string
-	NodeID  string
+	AllocID       string
+	NodeID        string
+	Namespace     string
+	ClientStatus  string
+	DesiredStatus string
+	ModifyIndex   uint64
 }
+
+// Terminal reports whether the event says the allocation stopped or is
+// being stopped.
+func (e AllocEvent) Terminal() bool { return terminal(e.ClientStatus, e.DesiredStatus) }
 
 // StreamAllocations reads the allocation topic of Nomad's event stream,
 // starting after index, and calls fn for every allocation event. It returns
@@ -203,8 +274,12 @@ func (c *Client) StreamAllocations(ctx context.Context, index uint64, connected 
 					Key     string
 					Payload struct {
 						Allocation *struct {
-							ID     string
-							NodeID string
+							ID            string
+							NodeID        string
+							Namespace     string
+							ClientStatus  string
+							DesiredStatus string
+							ModifyIndex   uint64
 						}
 					}
 				}
@@ -216,7 +291,8 @@ func (c *Client) StreamAllocations(ctx context.Context, index uint64, connected 
 					}
 					ev := AllocEvent{AllocID: e.Key}
 					if a := e.Payload.Allocation; a != nil {
-						ev.AllocID, ev.NodeID = a.ID, a.NodeID
+						ev = AllocEvent{AllocID: a.ID, NodeID: a.NodeID, Namespace: a.Namespace,
+							ClientStatus: a.ClientStatus, DesiredStatus: a.DesiredStatus, ModifyIndex: a.ModifyIndex}
 					}
 					fn(ev)
 				}

@@ -146,6 +146,29 @@ Off unless set. See [policy-sync.md](policy-sync.md) for the full description.
 | `NCO_POLICY_VAR_NAMESPACE` | `default` | Nomad namespace of these variables. |
 | `NCO_POLICY_NAMESPACED_DENY_FIELDS` | (none) | Rule fields refused in namespaced policies. |
 
+## Scoped names
+
+Off unless `NCO_NAMES_LISTEN` is set. See [names.md](names.md) for the full description.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NCO_NAMES_LISTEN` | (none: off) | `ip:port` the resolver listens on, UDP and TCP: `10.250.0.53:53`. The address must exist on the node; the operator retries until it can bind it. |
+| `NCO_NAMES_KEY` | (none, required) | The meta key that holds a service's name: `flect.svc`. A value that is not a DNS label (lowercase letters, digits, `-`, starting with a letter, at most 63) is never answered. |
+| `NCO_NAMES_BOUNDARY_KEYS` | (none, required) | Meta keys an asker and an instance must agree on, comma-separated: `flect.org,flect.scope`. An asker missing any of them is refused. |
+| `NCO_NAMES_UPSTREAM` | (none, required) | Resolvers for every other question, `ip` or `ip:port`, comma-separated, tried in order: `10.250.0.54`. |
+| `NCO_NAMES_TTL` | `5s` | TTL of internal answers, whole seconds. |
+| `NCO_NAMES_UPSTREAM_TIMEOUT` | `2s` | How long one upstream may take before the next is tried. |
+| `NCO_NAMES_SYNC_INTERVAL` | `30s` | How often the full allocation list is read. Events arrive in between. |
+| `NCO_NAMES_STATE_FILE` | (none) | File that keeps the table across restarts, so names keep working when the operator restarts while Nomad is unreachable. Recommended: `/var/lib/nomad-cilium-operator/names.json` (the drop-in creates the directory). |
+| `NCO_NAMES_PROBE_NAME` | `_nco-probe` | The name the resolver answers with `127.0.0.1` for the node itself, for the watchdog. It starts with `_`, so no service can have it. |
+
+Meta is read with the label rules of the allocation's namespace (`NCO_META_FROM`, profiles, trusted namespaces). The
+keys do not have to be label keys, but in practice they are: the boundary should be what policy separates.
+
+Binding port 53 needs `CAP_NET_BIND_SERVICE`; the shipped unit has no capabilities, so install
+[deploy/names.conf](../deploy/names.conf) as a drop-in. The token needs `read-job` in every namespace whose allocations
+are answered, on every node (it already has it with the policy in the deploy README).
+
 ## Observability
 
 | Variable | Default | Meaning |

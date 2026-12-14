@@ -39,6 +39,7 @@ func TestEndpoints(t *testing.T) {
 		io.WriteString(w, `[
 		 {"id":12,"status":{"state":"ready",
 		   "external-identifiers":{"cni-attachment-id":"11111111-1111-1111-1111-111111111111:eth0"},
+		   "networking":{"addressing":[{"ipv4":"10.250.1.7"}]},
 		   "labels":{"security-relevant":["reserved:init"]}}},
 		 {"id":13,"status":{"external-identifiers":{"container-id":"22222222-2222-2222-2222-222222222222"},
 		   "labels":{"security-relevant":["nomad:tenant=acme"]}}},
@@ -54,6 +55,9 @@ func TestEndpoints(t *testing.T) {
 	}
 	if eps[0].AllocID() != "11111111-1111-1111-1111-111111111111" || eps[0].Labels[0] != "reserved:init" {
 		t.Errorf("endpoint 0 = %+v", eps[0])
+	}
+	if len(eps[0].Addresses) != 1 || eps[0].Addresses[0].String() != "10.250.1.7" {
+		t.Errorf("addresses = %v", eps[0].Addresses)
 	}
 	if eps[1].AllocID() != "22222222-2222-2222-2222-222222222222" {
 		t.Errorf("the old container-id field is not read: %+v", eps[1])

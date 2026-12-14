@@ -16,6 +16,18 @@ calls; a missing required key or an invalid value leaves the endpoint in `init`;
 change whose event was lost is picked up by the resync; an event starts a pass; events for other nodes are ignored;
 orphans are reported, and deleted only when enabled; terminal allocations are never labelled.
 
+For scoped names ([names.md](names.md)), `internal/names` is tested the same way, against a fake agent and a fake Nomad
+with allocations on several nodes. The answer table is one test: a name of the asker's scope returns every healthy
+instance on any node; another scope of the same org gets its own instance, another org `NXDOMAIN`; `AAAA` for a known
+name is empty; untrusted, platform, `reserved:init`, host and unknown askers are refused; public names are forwarded and
+single-label names never are; the probe name is answered only for the node itself. Other tests cover: health during a
+rolling deploy (ready first, starting as a fallback, unhealthy never); a fresh asker read from Nomad once, also by ten
+questions at the same time; Nomad down (the table keeps answering and is marked stale, a new asker gets `SERVFAIL`); the
+agent down; an empty table (`SERVFAIL`, never `NXDOMAIN`); upstream failover; a stop event applied at once and not undone
+by an older full list; an in-place meta change; the state file; the wire format; and the listener over real UDP and TCP
+sockets, with the probe telling a healthy, a degraded (upstream mute) and a hung listener apart, and the systemd watchdog
+pinged only while the listener answers.
+
 ## Conformance test
 
 The unit tests cannot tell whether a new Cilium release still behaves the way the operator assumes. The conformance test
@@ -47,6 +59,16 @@ Then it checks, in order:
 12. A label value changes on running endpoints (the operator's cluster name is changed): the new value replaces the old
     one, with no write loop, and changing it back restores access.
 13. In steady state the operator writes nothing, and the event stream is connected.
+14. Scoped names, with the listener on a dummy interface at 10.250.0.53, `app` as the name key and `tenant` as the
+    boundary, and the machine's resolver as the upstream. Asked with `dig` from inside each allocation's network
+    namespace: `names-probe` passes; acme/client resolves `api` to acme-api with TTL 5; globex/client gets `NXDOMAIN`
+    for `api` and its own address for `client`; two jobs named `client` in acme are both answered; an unknown name is
+    `NXDOMAIN`; `AAAA` is empty; the platform job is `REFUSED`; the unlabelled job gets no address; public names are
+    forwarded for an app and for the platform job; after a reschedule `api` resolves to the new address; with Nomad
+    unreachable (an iptables rule for the operator) `api` still resolves and the table says stale, also after an
+    operator restart (from the state file); when Nomad is back the table is fresh; with the process stopped
+    (`SIGSTOP`), `names-probe` exits 2 and the app gets no answer at all rather than a stale one; after `SIGCONT` it
+    answers and the self-probe reports the listener up.
 
 Reachability is probed with `curl` from inside each allocation's network namespace. "Dropped" means ten attempts in a
 row failed. `nomad alloc exec` is not used for this: its exit status turned out not to be reliable enough to assert on,
@@ -83,8 +105,11 @@ The script prints `PASS` or `FAIL` per check and exits non-zero if any check fai
 
 ### What it does not cover
 
-- More than one node (tunnels, encryption between nodes).
-- Egress to the internet, DNS, and L7 policy.
+- More than one node (tunnels, encryption between nodes). For names: instances on other nodes are covered by the unit
+  tests only.
+- systemd: the watchdog restart itself (the test runs the operator without systemd; it checks what the watchdog acts on).
+- Resolver behaviour of base images (musl, glibc, search domains): that is RFC-0023's trial.
+- Egress policy to the internet, DNS policy, and L7 policy.
 - Orphan endpoints.
 - Nomad ACLs (the dev agent runs without them).
 - Kernel differences: the VM's kernel is not your nodes' kernel.

@@ -24,7 +24,8 @@ func TestAllocation(t *testing.T) {
 				t.Errorf("namespace = %q", r.URL.Query().Get("namespace"))
 			}
 			io.WriteString(w, `{"ID":"a1","Namespace":"prod","NodeID":"n1","JobID":"web","TaskGroup":"app",
-			 "ClientStatus":"running","DesiredStatus":"run",
+			 "ClientStatus":"running","DesiredStatus":"run","ModifyIndex":42,"DeploymentID":"d1",
+			 "DeploymentStatus":{"Healthy":true},"NetworkStatus":{"Address":"10.250.1.7"},
 			 "Job":{"Meta":{"tenant":"job"},"TaskGroups":[
 			   {"Name":"other","Meta":{"tenant":"wrong"}},
 			   {"Name":"app","Meta":{"tenant":"acme"}}]}}`)
@@ -32,6 +33,13 @@ func TestAllocation(t *testing.T) {
 			io.WriteString(w, `{"ID":"a2","ClientStatus":"complete","DesiredStatus":"run"}`)
 		case "/v1/allocation/a3":
 			io.WriteString(w, `{"ID":"a3","ClientStatus":"running","DesiredStatus":"stop"}`)
+		case "/v1/allocations":
+			if r.URL.Query().Get("task_states") != "false" {
+				t.Errorf("task states are asked for")
+			}
+			w.Header().Set("X-Nomad-Index", "77")
+			io.WriteString(w, `[{"ID":"a1","Namespace":"prod","NodeID":"n1","ClientStatus":"running","DesiredStatus":"run","ModifyIndex":42},
+			 {"ID":"a2","ClientStatus":"complete","DesiredStatus":"run"}]`)
 		case "/v1/agent/self":
 			io.WriteString(w, `{"stats":{"client":{"node_id":"n1"}}}`)
 		default:
@@ -51,6 +59,13 @@ func TestAllocation(t *testing.T) {
 	}
 	if a.NodeID != "n1" || a.Namespace != "prod" || a.JobMeta["tenant"] != "job" || a.GroupMeta["tenant"] != "acme" || a.Terminal {
 		t.Errorf("alloc = %+v", a)
+	}
+	if a.ModifyIndex != 42 || a.Address != "10.250.1.7" || a.Healthy == nil || !*a.Healthy || a.DeploymentID != "d1" || a.ClientStatus != "running" {
+		t.Errorf("names fields = %+v", a)
+	}
+	stubs, index, err := c.Allocations(ctx)
+	if err != nil || index != 77 || len(stubs) != 2 || stubs[0].ModifyIndex != 42 || stubs[0].Terminal() || !stubs[1].Terminal() {
+		t.Errorf("list = %+v, %d, %v", stubs, index, err)
 	}
 	for _, id := range []string{"a2", "a3"} {
 		if a, _ := c.Allocation(ctx, id); !a.Terminal {
@@ -78,7 +93,7 @@ func TestStreamAllocations(t *testing.T) {
 			t.Errorf("topic = %q", r.URL.Query().Get("topic"))
 		}
 		fmt.Fprintln(w, `{}`)
-		fmt.Fprintln(w, `{"Index":7,"Events":[{"Topic":"Allocation","Type":"AllocationUpdated","Key":"a1","Payload":{"Allocation":{"ID":"a1","NodeID":"n1"}}}]}`)
+		fmt.Fprintln(w, `{"Index":7,"Events":[{"Topic":"Allocation","Type":"AllocationUpdated","Key":"a1","Payload":{"Allocation":{"ID":"a1","NodeID":"n1","Namespace":"apps","ClientStatus":"running","DesiredStatus":"stop","ModifyIndex":6}}}]}`)
 		fmt.Fprintln(w, `not json`)
 		fmt.Fprintln(w, `{"Index":9,"Events":[{"Topic":"Node","Key":"n1"},{"Topic":"Allocation","Key":"a2"}]}`)
 		// The handler returns: the stream ends.
@@ -95,7 +110,9 @@ func TestStreamAllocations(t *testing.T) {
 	if !connected || gotIndex != "5" || last != 9 {
 		t.Errorf("connected=%v index=%q last=%d", connected, gotIndex, last)
 	}
-	if len(events) != 2 || events[0] != (AllocEvent{"a1", "n1"}) || events[1] != (AllocEvent{"a2", ""}) {
+	if len(events) != 2 || events[1] != (AllocEvent{AllocID: "a2"}) ||
+		events[0] != (AllocEvent{AllocID: "a1", NodeID: "n1", Namespace: "apps", ClientStatus: "running", DesiredStatus: "stop", ModifyIndex: 6}) ||
+		!events[0].Terminal() || events[1].Terminal() {
 		t.Errorf("events = %+v", events)
 	}
 }

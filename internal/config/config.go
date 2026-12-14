@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -52,6 +53,8 @@ type Config struct {
 
 	Policy Policy
 
+	Names Names
+
 	// Profiles give groups of Nomad namespaces their own label rules. When
 	// set, only namespaces listed in a profile may set labels.
 	Profiles []*Profile
@@ -78,6 +81,28 @@ type Policy struct {
 	DenyFields     []string // rule fields refused in namespaced policies
 	MaxBytes       int
 }
+
+// Names configures the optional scoped names resolver (RFC-0023 of Flect).
+// It is off unless Listen is set.
+type Names struct {
+	Listen       netip.AddrPort   // where the resolver listens, UDP and TCP
+	Key          string           // the meta key that holds a service's name
+	BoundaryKeys []string         // askers and instances must agree on these
+	Upstreams    []netip.AddrPort // where every other question goes
+	TTL          time.Duration
+	// How long one upstream may take before the next is tried.
+	UpstreamTimeout time.Duration
+	// How often the full allocation list is read (events come in between).
+	SyncInterval time.Duration
+	// The single-label name the resolver answers for the node itself, so a
+	// watchdog can test the internal path.
+	ProbeName string
+	// File that keeps the last table across restarts; "" for none.
+	StateFile string
+}
+
+// Enabled reports whether the names resolver should run.
+func (n Names) Enabled() bool { return n.Listen.IsValid() }
 
 // Enabled reports whether the policy sync should run.
 func (p Policy) Enabled() bool {
@@ -163,6 +188,8 @@ func FromEnv(get func(string) string, readFile func(string) ([]byte, error)) (*C
 	if p := c.Policy; p.AckPath != "" && (overlap(p.AckPath, p.NamespacedPath) || overlap(p.AckPath, p.ClusterPath)) {
 		errs = append(errs, "NCO_POLICY_ACK_PATH: must be outside the policy paths")
 	}
+
+	errs = append(errs, parseNames(str, dur, c)...)
 
 	if c.MetricsAddr == "off" {
 		c.MetricsAddr = ""
@@ -282,6 +309,87 @@ func parseRules(get func(string) string, prefix string, c *Config) []string {
 		}
 	}
 	return errs
+}
+
+func parseNames(str func(k, def string) string, dur func(k, def string) time.Duration, c *Config) []string {
+	var errs []string
+	n := &c.Names
+	n.TTL = dur("NCO_NAMES_TTL", "5s")
+	n.UpstreamTimeout = dur("NCO_NAMES_UPSTREAM_TIMEOUT", "2s")
+	n.SyncInterval = dur("NCO_NAMES_SYNC_INTERVAL", "30s")
+	n.ProbeName = strings.ToLower(str("NCO_NAMES_PROBE_NAME", "_nco-probe"))
+	n.StateFile = str("NCO_NAMES_STATE_FILE", "")
+	listen := str("NCO_NAMES_LISTEN", "")
+	if listen == "" || listen == "off" {
+		return errs
+	}
+	ap, err := addrPort(listen)
+	if err != nil {
+		return append(errs, "NCO_NAMES_LISTEN: use ip:port, for example 10.250.0.53:53")
+	}
+	n.Listen = ap
+	n.Key = str("NCO_NAMES_KEY", "")
+	if n.Key == "" {
+		errs = append(errs, "NCO_NAMES_KEY: required when NCO_NAMES_LISTEN is set")
+	}
+	n.BoundaryKeys = list(str("NCO_NAMES_BOUNDARY_KEYS", ""))
+	if len(n.BoundaryKeys) == 0 {
+		errs = append(errs, "NCO_NAMES_BOUNDARY_KEYS: required when NCO_NAMES_LISTEN is set (at least one key)")
+	}
+	for _, k := range n.BoundaryKeys {
+		if k == n.Key {
+			errs = append(errs, "NCO_NAMES_BOUNDARY_KEYS: must not contain NCO_NAMES_KEY")
+		}
+	}
+	for _, u := range list(str("NCO_NAMES_UPSTREAM", "")) {
+		up, err := addrPort(u)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("NCO_NAMES_UPSTREAM: %q is not ip or ip:port", u))
+			continue
+		}
+		if up == ap || (ap.Addr().IsUnspecified() && up.Port() == ap.Port() && (up.Addr().IsLoopback() || up.Addr().IsUnspecified())) {
+			errs = append(errs, "NCO_NAMES_UPSTREAM: must not be the resolver's own address")
+			continue
+		}
+		n.Upstreams = append(n.Upstreams, up)
+	}
+	if len(n.Upstreams) == 0 {
+		errs = append(errs, "NCO_NAMES_UPSTREAM: required when NCO_NAMES_LISTEN is set")
+	}
+	if n.TTL%time.Second != 0 || n.TTL > time.Hour {
+		errs = append(errs, "NCO_NAMES_TTL: use whole seconds, at most 1h")
+	}
+	if !probeName(n.ProbeName) {
+		errs = append(errs, "NCO_NAMES_PROBE_NAME: use one DNS label that starts with _ (so no service can have it)")
+	}
+	if n.StateFile != "" && !strings.HasPrefix(n.StateFile, "/") {
+		errs = append(errs, "NCO_NAMES_STATE_FILE: use an absolute path")
+	}
+	return errs
+}
+
+// addrPort parses "ip:port" or "ip" (port 53).
+func addrPort(s string) (netip.AddrPort, error) {
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
+	}
+	ip, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	return netip.AddrPortFrom(ip.Unmap(), 53), nil
+}
+
+func probeName(s string) bool {
+	if len(s) < 2 || len(s) > 63 || s[0] != '_' {
+		return false
+	}
+	for _, r := range s[1:] {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func profileName(s string) bool {
