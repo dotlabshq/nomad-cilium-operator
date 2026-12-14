@@ -20,6 +20,7 @@ const (
 	KindRefused   = "refused"
 	KindForwarded = "forwarded"
 	KindProbe     = "probe"
+	KindMalformed = "malformed"
 )
 
 // probeAddr is the address the probe name is answered with.
@@ -31,9 +32,11 @@ type Resolver struct {
 	table  *Table
 	askers interface {
 		Lookup(ctx context.Context, ip netip.Addr) (Asker, bool, error)
+		Recheck(ctx context.Context, ip netip.Addr) (Asker, bool, error)
 	}
 	allocs interface {
 		Asker(ctx context.Context, id string) (*Instance, error)
+		Reread(ctx context.Context, id string) (*Instance, error)
 	}
 	m   *Metrics
 	log *slog.Logger
@@ -50,13 +53,21 @@ func NewResolver(cfg config.Names, t *Table, a *Askers, s *Syncer, m *Metrics, l
 // nothing.
 func (r *Resolver) Handle(ctx context.Context, src netip.Addr, msg []byte, tcp bool) []byte {
 	q, err := dnsmsg.Parse(msg)
-	if err != nil || len(q.Labels) != 1 {
-		// Not a single-label question: forwarded unchanged, parsed or not.
-		var qp *dnsmsg.Query
-		if err == nil {
-			qp = &q
+	if err != nil {
+		// Not one well-formed question (two questions, a pointer in the
+		// question, garbage): FORMERR, never forwarded, so no single-label
+		// name can reach the upstream this way.
+		resp := dnsmsg.FormErr(msg)
+		if resp == nil {
+			r.m.dropped.Inc("reason", "malformed")
+			return nil
 		}
-		return r.forward(ctx, msg, qp, tcp)
+		r.m.answers.Inc("kind", KindMalformed, "result", "formerr")
+		return resp
+	}
+	if len(q.Labels) != 1 {
+		// Not a single-label question: forwarded unchanged.
+		return r.forward(ctx, msg, q, tcp)
 	}
 
 	limit := 0
@@ -94,11 +105,25 @@ func (r *Resolver) Handle(ctx context.Context, src netip.Addr, msg []byte, tcp b
 		return reply(KindRefused, dnsmsg.RcodeRefused, nil, 0)
 	}
 	in, err := r.allocs.Asker(ctx, ask.AllocID)
+	if err == nil && (in == nil || !bound(in, src)) {
+		// The address must be the allocation's own, and the allocation must
+		// run. The asker list or the table may be a moment old (an address
+		// given to a new endpoint, an allocation that just got its
+		// address): look once more at both, then refuse.
+		ask, found, err = r.askers.Recheck(ctx, src)
+		switch {
+		case err != nil:
+		case !found || ask.Init || ask.AllocID == "":
+			in = nil
+		default:
+			in, err = r.allocs.Reread(ctx, ask.AllocID)
+		}
+	}
 	if err != nil {
 		r.m.questions.Inc("kind", KindInternal)
 		return reply(KindInternal, dnsmsg.RcodeServFail, nil, 0)
 	}
-	if in == nil || !in.Trusted || in.Boundary == nil {
+	if in == nil || !in.Trusted || in.Boundary == nil || !bound(in, src) {
 		r.m.questions.Inc("kind", KindRefused)
 		return reply(KindRefused, dnsmsg.RcodeRefused, nil, 0)
 	}
@@ -126,6 +151,12 @@ func (r *Resolver) Handle(ctx context.Context, src netip.Addr, msg []byte, tcp b
 	}
 }
 
+// bound reports whether src is the allocation's own address and the
+// allocation runs.
+func bound(in *Instance, src netip.Addr) bool {
+	return in.Running && in.Addr == src.Unmap()
+}
+
 // local reports whether src is this node itself, the only asker the probe
 // name is answered for. A Cilium endpoint cannot send from these addresses.
 func (r *Resolver) local(src netip.Addr) bool {
@@ -135,7 +166,7 @@ func (r *Resolver) local(src netip.Addr) bool {
 
 // forward sends msg to the upstreams in order and returns the first answer.
 // When none answers it returns SERVFAIL, so that clients do not wait.
-func (r *Resolver) forward(ctx context.Context, msg []byte, q *dnsmsg.Query, tcp bool) []byte {
+func (r *Resolver) forward(ctx context.Context, msg []byte, q dnsmsg.Query, tcp bool) []byte {
 	r.m.questions.Inc("kind", KindForwarded)
 	start := time.Now()
 	for _, up := range r.cfg.Upstreams {
@@ -153,16 +184,12 @@ func (r *Resolver) forward(ctx context.Context, msg []byte, q *dnsmsg.Query, tcp
 			break
 		}
 	}
-	if q == nil {
-		r.m.dropped.Inc("reason", "unparsable")
-		return nil
-	}
 	limit := 0
 	if !tcp {
 		limit = q.MaxResponse()
 	}
 	r.m.answers.Inc("kind", KindForwarded, "result", "servfail")
-	return dnsmsg.Reply(*q, msg, dnsmsg.RcodeServFail, false, nil, 0, limit)
+	return dnsmsg.Reply(q, msg, dnsmsg.RcodeServFail, false, nil, 0, limit)
 }
 
 var errMismatch = errors.New("dns: reply does not match the question")

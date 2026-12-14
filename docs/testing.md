@@ -24,7 +24,10 @@ single-label names never are; the probe name is answered only for the node itsel
 rolling deploy (ready first, starting as a fallback, unhealthy never); a fresh asker read from Nomad once, also by ten
 questions at the same time; Nomad down (the table keeps answering and is marked stale, a new asker gets `SERVFAIL`); the
 agent down; an empty table (`SERVFAIL`, never `NXDOMAIN`); upstream failover; a stop event applied at once and not undone
-by an older full list; an in-place meta change; the state file; the wire format; and the listener over real UDP and TCP
+by an older full list; an in-place meta change; the state file; the asker's address bound to its running allocation
+(another address, a stopping allocation, a fresh allocation whose address is only in Nomad, an address reused by
+another org's new endpoint); `FORMERR` and no forwarding for malformed questions; the per-asker limits (a flood of
+slow questions from one asker is cut at its limit, other askers are admitted); the wire format; and the listener over real UDP and TCP
 sockets, with the probe telling a healthy, a degraded (upstream mute) and a hung listener apart, and the systemd watchdog
 pinged only while the listener answers.
 
@@ -64,7 +67,9 @@ Then it checks, in order:
     namespace: `names-probe` passes; acme/client resolves `api` to acme-api with TTL 5; globex/client gets `NXDOMAIN`
     for `api` and its own address for `client`; two jobs named `client` in acme are both answered; an unknown name is
     `NXDOMAIN`; `AAAA` is empty; the platform job is `REFUSED`; the unlabelled job gets no address; public names are
-    forwarded for an app and for the platform job; after a reschedule `api` resolves to the new address; with Nomad
+    forwarded for an app and for the platform job; a two-question query gets `FORMERR` and is not forwarded; an endpoint
+holding its 4 allowed TCP connections gets no fifth, while its neighbour and another org still resolve over TCP, and
+the drop is counted; after a reschedule `api` resolves to the new address; with Nomad
     unreachable (an iptables rule for the operator) `api` still resolves and the table says stale, also after an
     operator restart (from the state file); when Nomad is back the table is fresh; with the process stopped
     (`SIGSTOP`), `names-probe` exits 2 and the app gets no answer at all rather than a stale one; after `SIGCONT` it

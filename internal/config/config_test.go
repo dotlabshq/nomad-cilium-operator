@@ -162,7 +162,8 @@ func TestNames(t *testing.T) {
 	if !n.Enabled() || n.Listen.String() != "10.250.0.53:53" || n.Key != "flect.svc" ||
 		strings.Join(n.BoundaryKeys, ",") != "flect.org,flect.scope" || len(n.Upstreams) != 2 ||
 		n.Upstreams[0].String() != "10.250.0.54:53" || n.Upstreams[1].String() != "10.250.0.55:5353" ||
-		n.TTL != 5*time.Second || n.SyncInterval != 30*time.Second || n.ProbeName != "_nco-probe" {
+		n.TTL != 5*time.Second || n.SyncInterval != 30*time.Second || n.ProbeName != "_nco-probe" ||
+		n.MaxInFlight != 2048 || n.MaxTCP != 256 || n.AskerInFlight != 64 || n.AskerTCP != 8 {
 		t.Errorf("names = %+v", n)
 	}
 
@@ -174,6 +175,8 @@ func TestNames(t *testing.T) {
 		"key in boundary": {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org,svc", "NCO_NAMES_UPSTREAM": "10.0.0.1"},
 		"fractional ttl":  {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.0.0.1", "NCO_NAMES_TTL": "1500ms"},
 		"probe name":      {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.0.0.1", "NCO_NAMES_PROBE_NAME": "probe"},
+		"asker > max":     {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.0.0.1", "NCO_NAMES_ASKER_TCP": "300"},
+		"zero limit":      {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.0.0.1", "NCO_NAMES_ASKER_INFLIGHT": "0"},
 		"relative state":  {"NCO_NAMES_KEY": "svc", "NCO_NAMES_BOUNDARY_KEYS": "org", "NCO_NAMES_UPSTREAM": "10.0.0.1", "NCO_NAMES_STATE_FILE": "names.json"},
 	} {
 		env["NCO_NAMES_LISTEN"] = "10.250.0.53:53"

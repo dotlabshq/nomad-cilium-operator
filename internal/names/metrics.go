@@ -11,6 +11,7 @@ type Metrics struct {
 	questions      metrics.Counter
 	answers        metrics.Counter
 	dropped        metrics.Counter
+	askerDropped   metrics.Counter
 	upstreamErrors metrics.Counter
 	forwardSeconds metrics.Histogram
 	instances      metrics.Gauge
@@ -33,7 +34,8 @@ func NewMetrics(reg *metrics.Registry) *Metrics {
 	m := &Metrics{
 		questions:      reg.Counter(p+"questions_total", "Questions, by kind: internal, refused (internal name from an asker outside any boundary), forwarded, probe."),
 		answers:        reg.Counter(p+"answers_total", "Answers sent, by kind and result (noerror, nxdomain, refused, servfail, ...)."),
-		dropped:        reg.Counter(p+"dropped_total", "Questions dropped without an answer, by reason."),
+		dropped:        reg.Counter(p+"dropped_total", "Questions and TCP connections dropped without an answer, by reason: asker_limit, overload, malformed, unparsable."),
+		askerDropped:   reg.Counter(p+"asker_dropped_total", "Questions and TCP connections dropped because their asker (source address) was over its limit."),
 		upstreamErrors: reg.Counter(p+"upstream_errors_total", "Forwarded questions an upstream did not answer, by upstream."),
 		forwardSeconds: reg.Histogram(p+"forward_seconds", "Time to answer a forwarded question.", []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5}),
 		instances:      reg.Gauge(p+"table_instances", "Allocations that can be answered for a name."),

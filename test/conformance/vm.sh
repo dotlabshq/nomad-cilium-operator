@@ -188,8 +188,8 @@ if ! command -v docker >/dev/null || ! command -v jq >/dev/null || ! command -v 
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq && apt-get install -y -qq docker.io jq unzip curl iproute2 >/dev/null
 fi
-if ! command -v dig >/dev/null || ! command -v iptables >/dev/null; then
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dnsutils iptables >/dev/null
+if ! command -v dig >/dev/null || ! command -v iptables >/dev/null || ! command -v python3 >/dev/null; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dnsutils iptables python3 >/dev/null
 fi
 systemctl start docker 2>/dev/null || service docker start 2>/dev/null
 retry 30 docker info || { echo "docker does not start"; exit 1; }
@@ -421,7 +421,7 @@ ip link add nco-dns type dummy 2>/dev/null; ip link set nco-dns up
 ip addr add 10.250.0.53/32 dev nco-dns 2>/dev/null
 UPSTREAM=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf)
 NAMES_ENV="NCO_NAMES_LISTEN=10.250.0.53:53 NCO_NAMES_KEY=app NCO_NAMES_BOUNDARY_KEYS=tenant
-  NCO_NAMES_UPSTREAM=$UPSTREAM NCO_NAMES_SYNC_INTERVAL=3s NCO_NAMES_STATE_FILE=$W/names.json"
+  NCO_NAMES_UPSTREAM=$UPSTREAM NCO_NAMES_SYNC_INTERVAL=3s NCO_NAMES_STATE_FILE=$W/names.json NCO_NAMES_ASKER_TCP=4"
 NOMAD_BLOCK=(OUTPUT -o lo -p tcp --dport 4646 -m owner --uid-owner 0 -m comment --comment nco-conformance -j REJECT --reject-with tcp-reset)
 probe() { "$W/bin/nomad-cilium-operator" names-probe -target 10.250.0.53:53 -public example.com "$@"; }
 # dig from inside an allocation's network namespace: the asker is the endpoint.
@@ -434,6 +434,26 @@ addrs_of() { dns "$1" +short "${@:2}" | grep -E '^[0-9.]+$' | sort | tr '\n' ' '
 resolves() { [ "$(addrs_of "$1" "$2")" = "$3" ]; }        # resolves <alloc> <name> <sorted addresses>
 status_is() { [ "$(status_of "$1" "${@:3}")" = "$2" ]; }  # status_is <alloc> <STATUS> <dig args...>
 ttl_is() { [ "$(dns "$1" +noall +answer "$2" | awk '{print $2}' | sort -u)" = "$3" ]; }
+# A two-question query (the second question is "api."), sent from inside an
+# allocation; prints the response code.
+two_questions() {
+  local pid; pid=$(docker inspect -f '{{.State.Pid}}' "app-$1") || return 1
+  nsenter -t "$pid" -n python3 -c '
+import socket, struct
+q = b"\x03api\x00\x00\x01\x00\x01"
+msg = struct.pack(">HHHHHH", 4242, 0x0100, 2, 0, 0, 0) + q + q
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+s.sendto(msg, ("10.250.0.53", 53)); r = s.recv(512)
+print(r[3] & 0x0f if struct.unpack(">H", r[:2])[0] == 4242 else "bad id")'
+}
+# hold_tcp <alloc> <n> <seconds>: open n idle TCP connections to the listener.
+hold_tcp() {
+  local pid; pid=$(docker inspect -f '{{.State.Pid}}' "app-$1") || return 1
+  for _ in $(seq 1 "$2"); do
+    nsenter -t "$pid" -n bash -c "exec 3<>/dev/tcp/10.250.0.53/53 && sleep $3" >/dev/null 2>&1 &
+  done
+  sleep 1
+}
 names_metric() { curl -fsS http://127.0.0.1:9477/metrics | grep -qx "nomad_cilium_operator_names_$1"; }
 
 pkill -f "$W/bin/nomad-cilium-operator"; sleep 1
@@ -454,6 +474,18 @@ check "the platform job (no tenant) is REFUSED for api" status_is "$EDGE" REFUSE
 check "the unlabelled job (init) gets no address for api" resolves "$NOLABEL" api ""
 check "a public name is forwarded (acme/client)" status_is "$ACLIENT" NOERROR example.com
 check "a public name is forwarded for the platform job" status_is "$EDGE" NOERROR example.com
+F1=$(curl -fsS http://127.0.0.1:9477/metrics | grep '^nomad_cilium_operator_names_questions_total{kind="forwarded"}' | awk '{print $2}')
+check "a two-question query gets FORMERR (S5)" [ "$(two_questions "$ACLIENT")" = 1 ]
+F2=$(curl -fsS http://127.0.0.1:9477/metrics | grep '^nomad_cilium_operator_names_questions_total{kind="forwarded"}' | awk '{print $2}')
+check "and it is not forwarded ($F1 -> $F2)" [ "$F1" = "$F2" ]
+hold_tcp "$ACLIENT" 4 8
+check "per-asker limit (S2): acme/client holding 4 TCP connections gets no 5th" sh -c "! nsenter -t \$(docker inspect -f '{{.State.Pid}}' app-$ACLIENT) -n dig @10.250.0.53 +tcp +time=2 +tries=1 +short api | grep -q '^[0-9]'"
+check "while its neighbour in the same org still resolves over TCP" sh -c "nsenter -t \$(docker inspect -f '{{.State.Pid}}' app-$API) -n dig @10.250.0.53 +tcp +time=2 +tries=1 +short client | grep -q '^[0-9]'"
+check "and another org still resolves over TCP" sh -c "nsenter -t \$(docker inspect -f '{{.State.Pid}}' app-$GCLIENT) -n dig @10.250.0.53 +tcp +time=2 +tries=1 +short client | grep -q '^[0-9]'"
+check "and acme/client itself still resolves over UDP" resolves "$ACLIENT" api "$API_IP"
+check "the drop is counted for acme/client" sh -c "curl -fsS http://127.0.0.1:9477/metrics | grep -q 'names_asker_dropped_total{asker=\"$ACLIENT_IP\"}'"
+sleep 9
+check "when its connections close it resolves over TCP again" sh -c "nsenter -t \$(docker inspect -f '{{.State.Pid}}' app-$ACLIENT) -n dig @10.250.0.53 +tcp +time=2 +tries=1 +short api | grep -q '^[0-9]'"
 
 OLD_IP=$API_IP
 nomad alloc stop -detach "$API" >/dev/null

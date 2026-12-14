@@ -194,6 +194,23 @@ func lower(b []byte) string {
 	return string(out)
 }
 
+// FormErr builds a FORMERR response to a message that is not a query this
+// resolver accepts, or nil when the message must not be answered at all:
+// shorter than a header, or itself a response (answering it could start a
+// loop).
+func FormErr(msg []byte) []byte {
+	if len(msg) < HeaderLen || msg[2]&0x80 != 0 {
+		return nil
+	}
+	out := make([]byte, HeaderLen)
+	copy(out, msg[:2])
+	opcode := msg[2] & 0x78
+	rd := msg[2] & 0x01
+	out[2] = 0x80 | opcode | rd  // QR, opcode, RD
+	out[3] = 0x80 | RcodeFormErr // RA
+	return out
+}
+
 // Reply builds a response to q, whose raw message is msg. It copies the
 // question, sets the response code and adds an A record for every IPv4
 // address in ips, as many as fit in max bytes (0: no limit beyond 64 KiB).

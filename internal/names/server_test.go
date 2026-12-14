@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,6 +39,8 @@ func (f handlerFunc) Handle(ctx context.Context, src netip.Addr, msg []byte, tcp
 	return f(ctx, src, msg, tcp)
 }
 
+var testLimits = Limits{MaxInFlight: 2048, MaxTCP: 256, AskerInFlight: 64, AskerTCP: 8}
+
 // listenSame binds UDP and TCP on one free loopback port.
 func listenSame(t *testing.T, e *env) *Server { return bindSame(t, e.res, e.m) }
 
@@ -50,7 +53,7 @@ func bindSame(t *testing.T, h Handler, m *Metrics) *Server {
 		}
 		addr := l.LocalAddr().(*net.UDPAddr).AddrPort()
 		l.Close()
-		if srv, err := Listen(addr, h, m, quiet); err == nil {
+		if srv, err := Listen(addr, testLimits, h, m, quiet); err == nil {
 			return srv
 		}
 	}
@@ -63,8 +66,9 @@ func TestServerEndToEnd(t *testing.T) {
 	e := newEnv(t, map[string]string{"NCO_NAMES_UPSTREAM": up.String()})
 	e.res.exchange = exchange // the real one
 	e.scene()
-	// In this test the asker is loopback: make it acme/prod's auth.
-	e.agent.add(200, aid(1), "127.0.0.1", "nomad:x=y")
+	// In this test the asker is loopback: an allocation of acme/prod there.
+	e.nomad.put(aid(60), "apps", "acme-local", "127.0.0.1", meta("acme", "prod", "local"), nil)
+	e.agent.add(200, aid(60), "127.0.0.1", "nomad:x=y")
 	e.syncer.Sync(context.Background())
 
 	srv := listenSame(t, e)
@@ -168,5 +172,107 @@ func TestWatchdogNotifiesOnlyWhileAlive(t *testing.T) {
 	case n := <-notes:
 		t.Errorf("pinged %q with the listener down", n)
 	case <-time.After(1500 * time.Millisecond):
+	}
+}
+
+// S2: one asker cannot take every slot.
+func TestPerAskerLimits(t *testing.T) {
+	e := newEnv(t, nil)
+	s := &Server{m: e.m, log: quiet, limits: Limits{MaxInFlight: 10, MaxTCP: 4, AskerInFlight: 3, AskerTCP: 2}, askers: map[netip.Addr]*askerLoad{}}
+	a, b := netip.MustParseAddr("10.250.1.1"), netip.MustParseAddr("10.250.1.5")
+	for i := 0; i < 3; i++ {
+		if !s.admit(a, false) {
+			t.Fatalf("question %d of a refused", i)
+		}
+	}
+	if s.admit(a, false) {
+		t.Error("a fourth question of a admitted")
+	}
+	if !s.admit(b, false) {
+		t.Error("b is refused because of a")
+	}
+	s.release(a, false)
+	if !s.admit(a, false) {
+		t.Error("a is still refused after a slot was released")
+	}
+	if !s.admit(a, true) || !s.admit(a, true) || s.admit(a, true) {
+		t.Error("TCP connections of a are not limited to 2")
+	}
+	if !s.admit(b, true) || !s.admit(b, true) || s.admit(netip.MustParseAddr("10.250.1.9"), true) {
+		t.Error("the node-wide TCP limit (4) does not hold")
+	}
+	var buf strings.Builder
+	e.reg.Write(&buf)
+	for _, want := range []string{
+		`nomad_cilium_operator_names_dropped_total{reason="asker_limit"} 2`,
+		`nomad_cilium_operator_names_dropped_total{reason="overload"} 1`,
+		`nomad_cilium_operator_names_asker_dropped_total{asker="10.250.1.1"} 2`,
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("metrics lack %s", want)
+		}
+	}
+	// Idle askers are forgotten (unless logged recently).
+	s.release(b, false)
+	s.release(b, true)
+	s.release(b, true)
+	if _, ok := s.askers[b]; ok {
+		t.Error("an idle asker is kept")
+	}
+}
+
+// S2 over a real socket: a flood of slow questions from one asker is cut at
+// its limit; the questions within the limit are answered.
+func TestAskerFloodIsDropped(t *testing.T) {
+	e := newEnv(t, nil)
+	release := make(chan struct{})
+	var handled sync.WaitGroup
+	h := handlerFunc(func(ctx context.Context, _ netip.Addr, msg []byte, _ bool) []byte {
+		handled.Add(1)
+		defer handled.Done()
+		<-release // a name whose servers never answer
+		q, _ := dnsmsg.Parse(msg)
+		return dnsmsg.Reply(q, msg, dnsmsg.RcodeServFail, false, nil, 0, 512)
+	})
+	srv := bindSame(t, h, e.m)
+	srv.limits = Limits{MaxInFlight: 100, MaxTCP: 10, AskerInFlight: 4, AskerTCP: 2}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go srv.Serve(ctx)
+
+	c, err := net.Dial("udp", srv.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := 0; i < 20; i++ {
+		msg, _ := dnsmsg.NewQuery(uint16(i), "slow.example", dnsmsg.TypeA)
+		c.Write(msg)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var buf strings.Builder
+		e.reg.Write(&buf)
+		if strings.Contains(buf.String(), `names_asker_dropped_total{asker="127.0.0.1"} 16`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("drops not counted:\n%s", buf.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(release)
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	answered := 0
+	buf := make([]byte, 512)
+	for {
+		if _, err := c.Read(buf); err != nil {
+			break
+		}
+		answered++
+		c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	}
+	if answered != 4 {
+		t.Errorf("%d answered, want the 4 within the limit", answered)
 	}
 }

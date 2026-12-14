@@ -20,8 +20,13 @@ Resolving a name grants nothing. Who may connect to whom is still decided by Cil
 
 ## What is answered
 
-A question with **one label** (`org.`) is an internal name. Everything else, including the root, `.consul` names and
-reverse lookups, is forwarded to `NCO_NAMES_UPSTREAM` unchanged, and the upstream's answer is passed back unchanged.
+A question with **one label** (`org.`) is an internal name. Every other well-formed query, including the root,
+`.consul` names and reverse lookups, is forwarded to `NCO_NAMES_UPSTREAM` unchanged, and the upstream's answer is passed
+back unchanged.
+
+A message that is not exactly one well-formed question (two questions, a compression pointer or a bad length in the
+question, garbage after a valid header) gets `FORMERR` and is never forwarded, so no single-label name reaches the
+upstream that way. A message shorter than a header, or a response, is dropped.
 
 For an internal name:
 
@@ -33,6 +38,7 @@ For an internal name:
 | Not an endpoint of this node (the host, a host-network job, an unknown address) | any | `REFUSED` |
 | An endpoint still in `reserved:init` | any | `REFUSED` |
 | An endpoint of an untrusted namespace, or one missing a boundary key (platform jobs) | any | `REFUSED` |
+| An endpoint whose allocation is not running, or whose allocation's address is not the source address | any | `REFUSED` (after one fresh look, see below) |
 | This node itself (loopback or the listen address) | `NCO_NAMES_PROBE_NAME` (`_nco-probe`) | `127.0.0.1`, for the watchdog |
 
 `NXDOMAIN` carries no SOA record, so no resolver caches the "no". An internal name is never forwarded: a second
@@ -56,6 +62,11 @@ asks). The endpoint's `cni-attachment-id` gives the Nomad allocation, and the al
 the values of `NCO_NAMES_BOUNDARY_KEYS`, read with the label rules of the allocation's namespace (its profile, or the
 top-level rules). An allocation the table does not have yet, because it started a moment ago, is read from Nomad once
 and shared by every question that waits for it.
+
+The asker is answered only if its allocation is running and the allocation's own address (from Nomad) is the source
+address. If not, the endpoint list and the allocation are read again once (the list may be up to a poll interval old,
+for example when an address was just given to a new endpoint; the table may not have a fresh allocation's address yet),
+and the asker is refused if they still do not agree. The allocation is read again at most once a second.
 
 The asker is identified by address only. That is sound because Cilium drops packets an endpoint sends from an address
 that is not its own, and the listener is on the node, so the packet never crossed a network where it could be forged.
@@ -133,7 +144,8 @@ restart would not free the address. Labelling never waits for the names listener
 | Internal answers break but forwarding works (a bug in the table) | The probe name goes through the internal path, so the self-probe sees it. |
 | Two jobs claim one name in one boundary | Both are answered, it is logged once, `names_table_conflicts` counts it. |
 | An allocation is stopped | It is removed when the stop is scheduled (event), at the latest at the next full sync. Callers may still hold its address for the TTL. |
-| Overload | At most 2048 questions are answered at once and 256 TCP connections kept; beyond that questions are dropped (`names_dropped_total`) and clients retry. |
+| One asker floods the listener, or asks for names whose servers never answer | Each asker (source address) has at most `NCO_NAMES_ASKER_INFLIGHT` (64) questions being answered and `NCO_NAMES_ASKER_TCP` (8) TCP connections open; beyond that its questions are dropped (`names_dropped_total{reason="asker_limit"}`, `names_asker_dropped_total{asker}`, a warning at most once a minute per asker). Other askers on the node are not affected. |
+| Overload of the whole listener | At most `NCO_NAMES_MAX_INFLIGHT` (2048) questions are answered at once and `NCO_NAMES_MAX_TCP` (256) TCP connections kept; beyond that questions are dropped (`reason="overload"`) and clients retry. |
 
 ## Metrics
 
@@ -143,7 +155,8 @@ All prefixed `nomad_cilium_operator_names_`:
 |---|---|---|
 | `questions_total{kind}` | counter | `internal`, `refused` (internal name from an asker outside any boundary), `forwarded`, `probe`. |
 | `answers_total{kind,result}` | counter | By the result: `noerror`, `nxdomain`, `refused`, `servfail`, … |
-| `dropped_total{reason}` | counter | `overload`, `unparsable` (a message no upstream answered and that could not be parsed). |
+| `dropped_total{reason}` | counter | Questions and TCP connections dropped: `asker_limit`, `overload`, `malformed` (shorter than a header, or a response). |
+| `asker_dropped_total{asker}` | counter | The same for `asker_limit`, by source address. Bounded by the node's endpoint address range. |
 | `upstream_errors_total{upstream}` | counter | Forwarded questions an upstream did not answer in time. |
 | `forward_seconds` | histogram | Time to answer a forwarded question. |
 | `table_instances` | gauge | Allocations that can be answered for a name. |
@@ -160,8 +173,8 @@ All prefixed `nomad_cilium_operator_names_`:
 | `probe_failures_total` | counter | Self-probes that failed. |
 
 Worth alerting on: `listener_up == 0`, a `probe_last_success_timestamp_seconds` older than a minute (also catches a hung
-process that still serves metrics), `table_ready == 0`, `table_age_seconds > 300`, `table_conflicts > 0`, and a rising
-`upstream_errors_total`.
+process that still serves metrics), `table_ready == 0`, `table_age_seconds > 300`, `table_conflicts > 0`, a rising
+`upstream_errors_total`, and a rising `dropped_total{reason="asker_limit"}` (one endpoint is flooding).
 
 ## Setting it up
 

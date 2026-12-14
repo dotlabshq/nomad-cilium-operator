@@ -62,9 +62,17 @@ With `NCO_NAMES_LISTEN` set, the operator also answers names (see [names.md](nam
   (`127.0.0.1`) reveals nothing.
 - **Forwarding is unchanged.** Other questions go to the upstream as they came, from a fresh socket each time. The
   listener does not cache.
-- **Exhaustion.** Questions in flight and TCP connections are capped, so a workload that floods the listener loses its
-  own answers (and those of its node's neighbours) but cannot exhaust the node's memory. Rate limits per endpoint, if
-  you need them, belong in policy or in the upstream.
+- **The address is bound to the allocation.** An asker is answered only when its allocation runs and the allocation's
+  own address is the source address; otherwise the endpoint list and the allocation are read once more, then the asker
+  is refused. A stale endpoint list (an address just given to a new endpoint) therefore cannot lend one allocation's
+  boundary to another.
+- **Malformed questions are not forwarded.** Two questions, a pointer in the question or a bad length get `FORMERR`;
+  only well-formed multi-label questions go to the upstream.
+- **Exhaustion.** Each asker (source address) has its own cap on questions in flight and on TCP connections
+  (`NCO_NAMES_ASKER_INFLIGHT`, `NCO_NAMES_ASKER_TCP`), under the listener-wide caps. A workload that floods the
+  listener, or asks for names whose servers never answer, loses its own answers, not its neighbours'. Cilium policy
+  cannot rate-limit DNS and the upstream sees only the operator, so the limit has to be here. Several endpoints acting
+  together can still reach the listener-wide cap; size `NCO_NAMES_MAX_INFLIGHT` for the node.
 - **Capabilities.** Port 53 needs `CAP_NET_BIND_SERVICE`; the drop-in grants that one capability and nothing else.
 
 ## Write policies against the label source

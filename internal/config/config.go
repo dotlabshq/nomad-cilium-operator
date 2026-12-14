@@ -99,6 +99,10 @@ type Names struct {
 	ProbeName string
 	// File that keeps the last table across restarts; "" for none.
 	StateFile string
+	// Limits: questions being answered at once and open TCP connections,
+	// for the whole listener and per asker (source address).
+	MaxInFlight, MaxTCP     int
+	AskerInFlight, AskerTCP int
 }
 
 // Enabled reports whether the names resolver should run.
@@ -319,6 +323,24 @@ func parseNames(str func(k, def string) string, dur func(k, def string) time.Dur
 	n.SyncInterval = dur("NCO_NAMES_SYNC_INTERVAL", "30s")
 	n.ProbeName = strings.ToLower(str("NCO_NAMES_PROBE_NAME", "_nco-probe"))
 	n.StateFile = str("NCO_NAMES_STATE_FILE", "")
+	count := func(k string, def int) int {
+		v := str(k, strconv.Itoa(def))
+		i, err := strconv.Atoi(v)
+		if err != nil || i < 1 || i > 1<<20 {
+			errs = append(errs, k+": not a positive whole number")
+		}
+		return i
+	}
+	n.MaxInFlight = count("NCO_NAMES_MAX_INFLIGHT", 2048)
+	n.MaxTCP = count("NCO_NAMES_MAX_TCP", 256)
+	n.AskerInFlight = count("NCO_NAMES_ASKER_INFLIGHT", 64)
+	n.AskerTCP = count("NCO_NAMES_ASKER_TCP", 8)
+	if n.AskerInFlight > n.MaxInFlight {
+		errs = append(errs, "NCO_NAMES_ASKER_INFLIGHT: must not be above NCO_NAMES_MAX_INFLIGHT")
+	}
+	if n.AskerTCP > n.MaxTCP {
+		errs = append(errs, "NCO_NAMES_ASKER_TCP: must not be above NCO_NAMES_MAX_TCP")
+	}
 	listen := str("NCO_NAMES_LISTEN", "")
 	if listen == "" || listen == "off" {
 		return errs

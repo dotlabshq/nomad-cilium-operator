@@ -160,6 +160,10 @@ Off unless `NCO_NAMES_LISTEN` is set. See [names.md](names.md) for the full desc
 | `NCO_NAMES_UPSTREAM_TIMEOUT` | `2s` | How long one upstream may take before the next is tried. |
 | `NCO_NAMES_SYNC_INTERVAL` | `30s` | How often the full allocation list is read. Events arrive in between. |
 | `NCO_NAMES_STATE_FILE` | (none) | File that keeps the table across restarts, so names keep working when the operator restarts while Nomad is unreachable. Recommended: `/var/lib/nomad-cilium-operator/names.json` (the drop-in creates the directory). |
+| `NCO_NAMES_ASKER_INFLIGHT` | `64` | Questions one asker (source address) may have being answered at once. Beyond it, its questions are dropped. |
+| `NCO_NAMES_ASKER_TCP` | `8` | TCP connections one asker may keep open. |
+| `NCO_NAMES_MAX_INFLIGHT` | `2048` | Questions being answered at once, all askers together. |
+| `NCO_NAMES_MAX_TCP` | `256` | TCP connections open, all askers together. |
 | `NCO_NAMES_PROBE_NAME` | `_nco-probe` | The name the resolver answers with `127.0.0.1` for the node itself, for the watchdog. It starts with `_`, so no service can have it. |
 
 Meta is read with the label rules of the allocation's namespace (`NCO_META_FROM`, profiles, trusted namespaces). The

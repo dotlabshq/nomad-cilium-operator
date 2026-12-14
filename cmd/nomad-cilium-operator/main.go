@@ -203,7 +203,9 @@ func startNames(ctx context.Context, cfg *config.Config, agent *cilium.Client, s
 		var lastLog time.Time
 		for {
 			var err error
-			if srv, err = names.Listen(n.Listen, res, nm, log); err == nil {
+			if srv, err = names.Listen(n.Listen, names.Limits{
+				MaxInFlight: n.MaxInFlight, MaxTCP: n.MaxTCP, AskerInFlight: n.AskerInFlight, AskerTCP: n.AskerTCP,
+			}, res, nm, log); err == nil {
 				break
 			}
 			nm.BindFailed()

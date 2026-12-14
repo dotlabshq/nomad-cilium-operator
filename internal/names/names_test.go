@@ -690,3 +690,91 @@ func TestStateFileFollowsEvents(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// S4: an asker is answered only from its allocation's own address, while
+// the allocation runs.
+func TestAskerAddressBinding(t *testing.T) {
+	e := newEnv(t, nil)
+	e.scene()
+	e.syncer.Sync(context.Background())
+
+	// An endpoint whose allocation has another address is refused.
+	e.agent.add(130, aid(1), "10.250.1.30", "nomad:x=y")
+	time.Sleep(missRefresh)
+	if got := rc(e.ask(t, "10.250.1.30", "org", dnsmsg.TypeA)); got != "refused" {
+		t.Errorf("address not the allocation's own: %s", got)
+	}
+
+	// An allocation that is being stopped, endpoint still there: refused.
+	e.nomad.put(aid(8), "apps", "acme-worker", "10.250.1.8", meta("acme", "prod", ""), func(a *nomad.Alloc) { a.DesiredStatus = "stop" })
+	e.table.Upsert(NewInstance(e.cfg, e.nomad.allocs[aid(8)]))
+	time.Sleep(rereadEvery)
+	if got := rc(e.ask(t, "10.250.1.8", "org", dnsmsg.TypeA)); got != "refused" {
+		t.Errorf("stopping asker: %s", got)
+	}
+
+	// A fresh allocation the table has without an address yet (its first
+	// event came before its network): read again, then answered.
+	e.nomad.put(aid(31), "apps", "acme-fresh", "", meta("acme", "prod", "fresh"), func(a *nomad.Alloc) { a.ClientStatus = "pending" })
+	e.table.Upsert(NewInstance(e.cfg, e.nomad.allocs[aid(31)]))
+	e.nomad.put(aid(31), "apps", "acme-fresh", "10.250.1.31", meta("acme", "prod", "fresh"), nil)
+	e.agent.add(131, aid(31), "10.250.1.31", "nomad:x=y")
+	time.Sleep(missRefresh)
+	if got := strings.Join(ips(t, e.ask(t, "10.250.1.31", "org", dnsmsg.TypeA)), ","); got != "10.250.2.2,10.250.3.3" {
+		t.Errorf("fresh asker with its address only in Nomad: %q", got)
+	}
+
+	// An address reused by a new endpoint of another org while the asker
+	// map is a moment old: the old allocation stopped, so the map is read
+	// again and the new endpoint gets its own boundary, never the old one.
+	e.nomad.put(aid(4), "apps", "acme-staging-org", "10.250.1.4", meta("acme", "staging", "org"), func(a *nomad.Alloc) { a.ClientStatus = "complete" })
+	e.syncer.onEvent(nomad.AllocEvent{AllocID: aid(4), Namespace: "apps", ClientStatus: "complete", DesiredStatus: "run", ModifyIndex: e.nomad.index})
+	e.nomad.put(aid(32), "apps", "globex-new", "10.250.1.4", meta("globex", "prod", "new"), nil)
+	e.agent.mu.Lock()
+	for i := range e.agent.eps {
+		if e.agent.eps[i].ID == 104 {
+			e.agent.eps[i] = cilium.Endpoint{ID: 132, AttachmentID: aid(32) + ":eth0", Labels: []string{"nomad:x=y"},
+				Addresses: []netip.Addr{netip.MustParseAddr("10.250.1.4")}}
+		}
+	}
+	e.agent.mu.Unlock()
+	time.Sleep(missRefresh)
+	if got := strings.Join(ips(t, e.ask(t, "10.250.1.4", "auth", dnsmsg.TypeA)), ","); got != "10.250.1.5" {
+		t.Errorf("reused address: %q, want globex's auth", got)
+	}
+	if got := rc(e.ask(t, "10.250.1.4", "org", dnsmsg.TypeA)); got != "nxdomain" {
+		t.Errorf("reused address sees acme's org: %s", got)
+	}
+}
+
+// S5: a message the parser refuses gets FORMERR and is never forwarded.
+func TestMalformedIsNotForwarded(t *testing.T) {
+	e := newEnv(t, nil)
+	e.scene()
+	e.syncer.Sync(context.Background())
+	one, _ := dnsmsg.NewQuery(5, "org", dnsmsg.TypeA)
+	two := append([]byte(nil), one...)
+	two[5] = 2 // two questions, carrying a single-label name
+	two = append(two, one[12:]...)
+	pointer := append(append(append([]byte(nil), one[:12]...), 0xC0, 0x0C), 0, 1, 0, 1)
+	response := append([]byte(nil), one...)
+	response[2] |= 0x80
+	ctx := context.Background()
+	src := netip.MustParseAddr("10.250.1.1")
+	for name, msg := range map[string][]byte{"two questions": two, "pointer": pointer, "label too long": append(append([]byte(nil), one[:12]...), 64, 1)} {
+		resp := e.res.Handle(ctx, src, msg, false)
+		if rc(resp) != "formerr" || dnsmsg.ID(resp) != 5 {
+			t.Errorf("%s: %s", name, rc(resp))
+		}
+	}
+	for name, msg := range map[string][]byte{"short": one[:6], "a response": response} {
+		if resp := e.res.Handle(ctx, src, msg, false); resp != nil {
+			t.Errorf("%s answered: %s", name, rc(resp))
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.sent) != 0 {
+		t.Errorf("forwarded: %v", e.sent)
+	}
+}

@@ -36,6 +36,7 @@ type Syncer struct {
 	queued   map[string]bool
 	inflight map[string]*fetch
 	missing  map[string]time.Time // allocations Nomad does not know, recently
+	reread   map[string]time.Time // last Reread per allocation
 	failing  bool                 // the last full sync failed (log once)
 }
 
@@ -59,6 +60,7 @@ func NewSyncer(cfg *config.Config, n Nomad, t *Table, m *Metrics, log *slog.Logg
 		queued:   map[string]bool{},
 		inflight: map[string]*fetch{},
 		missing:  map[string]time.Time{},
+		reread:   map[string]time.Time{},
 	}
 }
 
@@ -327,6 +329,37 @@ func (s *Syncer) Asker(ctx context.Context, id string) (*Instance, error) {
 	if in, ok := s.table.Alloc(id); ok {
 		return in, nil
 	}
+	return s.shared(ctx, id)
+}
+
+// rereadEvery limits how often Reread asks Nomad for one allocation.
+const rereadEvery = time.Second
+
+// Reread reads an asker's allocation from Nomad again, even when the table
+// has it: the table's copy may be a moment old (an allocation that just got
+// its address). At most once per rereadEvery per allocation; otherwise the
+// table's copy is returned.
+func (s *Syncer) Reread(ctx context.Context, id string) (*Instance, error) {
+	s.mu.Lock()
+	last, ok := s.reread[id]
+	now := s.now()
+	if ok && now.Sub(last) < rereadEvery {
+		s.mu.Unlock()
+		in, _ := s.table.Alloc(id)
+		return in, nil
+	}
+	s.reread[id] = now
+	for k, t := range s.reread {
+		if now.Sub(t) > time.Minute {
+			delete(s.reread, k)
+		}
+	}
+	s.mu.Unlock()
+	return s.shared(ctx, id)
+}
+
+// shared reads one allocation from Nomad; concurrent callers share the read.
+func (s *Syncer) shared(ctx context.Context, id string) (*Instance, error) {
 	s.mu.Lock()
 	if t, ok := s.missing[id]; ok && s.now().Sub(t) < missingTTL {
 		s.mu.Unlock()

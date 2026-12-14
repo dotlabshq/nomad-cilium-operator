@@ -113,12 +113,22 @@ func (a *Askers) refresh(ctx context.Context) {
 // returns an error only when the address is unknown and the agent could not
 // be asked.
 func (a *Askers) Lookup(ctx context.Context, ip netip.Addr) (Asker, bool, error) {
+	return a.lookup(ctx, ip, false)
+}
+
+// Recheck refreshes the list (rate-limited like a miss) and looks again:
+// for an asker whose entry may be a moment old.
+func (a *Askers) Recheck(ctx context.Context, ip netip.Addr) (Asker, bool, error) {
+	return a.lookup(ctx, ip, true)
+}
+
+func (a *Askers) lookup(ctx context.Context, ip netip.Addr, force bool) (Asker, bool, error) {
 	ip = ip.Unmap()
 	a.mu.Lock()
 	e, ok := a.byIP[ip]
 	recent := a.now().Sub(a.lastStart) < missRefresh
 	a.mu.Unlock()
-	if ok {
+	if ok && !force {
 		return e, true, nil
 	}
 	if !recent {
